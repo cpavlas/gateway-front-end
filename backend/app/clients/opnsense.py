@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import re
+import socket
 import ssl
 import time
+from contextlib import suppress
 from typing import Any, Literal
 
 import httpx
@@ -32,15 +36,104 @@ YOUTUBE_BLOCK_DOMAINS: tuple[str, ...] = (
     "m.youtube.com",
     "music.youtube.com",
     "kids.youtube.com",
+    "tv.youtube.com",
+    "s.youtube.com",
     "youtu.be",
     "googlevideo.com",
+    "redirector.googlevideo.com",
+    "manifest.googlevideo.com",
     "ytimg.com",
     "i.ytimg.com",
     "s.ytimg.com",
+    "i9.ytimg.com",
     "yt3.ggpht.com",
+    "yt4.ggpht.com",
+    "yt3.googleusercontent.com",
     "youtubei.googleapis.com",
     "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+    "wide-youtube.l.google.com",
+    "youtube-ui.l.google.com",
 )
+
+YOUTUBE_ALLOWED_DOMAIN_SUFFIXES: tuple[str, ...] = (
+    "youtube.com",
+    "youtu.be",
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com",
+    "youtube-nocookie.com",
+    "youtubei.googleapis.com",
+    "yt3.googleusercontent.com",
+    "wide-youtube.l.google.com",
+    "youtube-ui.l.google.com",
+)
+_SAFE_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+
+
+def validate_youtube_alias_domain(raw_domain: str) -> str | None:
+    """Return normalized hostname if valid for `gateway_youtube_domains`, else None."""
+    host = str(raw_domain or "").strip().lower().rstrip(".")
+    if not host or "." not in host or ".." in host or len(host) > 253:
+        return None
+    if not _SAFE_HOSTNAME_RE.match(host):
+        return None
+    if not any(
+        host == suffix or host.endswith(f".{suffix}")
+        for suffix in YOUTUBE_ALLOWED_DOMAIN_SUFFIXES
+    ):
+        return None
+    return host
+
+
+def normalize_youtube_alias_domains(
+    extra_domains: list[str] | tuple[str, ...] | None = None,
+    *,
+    max_items: int = 500,
+) -> list[str]:
+    """Merge default & observed YouTube/GoogleVideo domains and validate hostnames."""
+    raw_candidates: list[str] = list(YOUTUBE_BLOCK_DOMAINS)
+    if extra_domains:
+        raw_candidates.extend(extra_domains)
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        host = validate_youtube_alias_domain(raw)
+        if host and host not in seen:
+            seen.add(host)
+            normalized.append(host)
+            if len(normalized) >= max(1, max_items):
+                break
+    return normalized
+
+
+def _build_alias_set_item_payload(
+    alias_dict: dict[str, Any],
+    alias_name: str,
+    content_lines: list[str],
+    *,
+    default_type: str = "host",
+    default_description: str = "Managed by Gateway Front-End Container",
+) -> dict[str, Any]:
+    """Construct a standard OPNsense MVC `/api/firewall/alias/set_item/{uuid}` payload."""
+    return {
+        "alias": {
+            "enabled": str(alias_dict.get("enabled", "1")),
+            "name": str(alias_dict.get("name", alias_name)),
+            "type": _extract_selected_option(
+                alias_dict.get("type"), default=default_type
+            ),
+            "proto": _extract_selected_option(alias_dict.get("proto"), default=""),
+            "interface": _extract_selected_option(
+                alias_dict.get("interface"), default=""
+            ),
+            "counters": str(alias_dict.get("counters", "1")),
+            "updatefreq": str(alias_dict.get("updatefreq", "")),
+            "content": "\n".join(content_lines),
+            "description": str(alias_dict.get("description", default_description)),
+        }
+    }
 
 
 def validate_ipv4_address(ip: str) -> str:
@@ -291,23 +384,13 @@ class OPNsenseClient:
         if remove_ip and remove_ip in updated_ips:
             updated_ips = [item for item in updated_ips if item != remove_ip]
 
-        set_payload = {
-            "alias": {
-                "enabled": str(alias_dict.get("enabled", "1")),
-                "name": str(alias_dict.get("name", target_alias)),
-                "type": _extract_selected_option(alias_dict.get("type"), default="host"),
-                "proto": _extract_selected_option(alias_dict.get("proto"), default=""),
-                "interface": _extract_selected_option(
-                    alias_dict.get("interface"), default=""
-                ),
-                "counters": str(alias_dict.get("counters", "1")),
-                "updatefreq": str(alias_dict.get("updatefreq", "")),
-                "content": "\n".join(updated_ips),
-                "description": str(
-                    alias_dict.get("description", "Managed by Gateway Front-End Container")
-                ),
-            }
-        }
+        set_payload = _build_alias_set_item_payload(
+            alias_dict,
+            target_alias,
+            updated_ips,
+            default_type="host",
+            default_description="Managed by Gateway Front-End Container",
+        )
         set_resp = await client.post(
             f"/api/firewall/alias/set_item/{uuid}", json=set_payload
         )
@@ -425,27 +508,13 @@ class OPNsenseClient:
                         )
                         upd_resp = await client.post(
                             f"/api/firewall/alias/set_item/{uuid_val}",
-                            json={
-                                "alias": {
-                                    "enabled": str(alias_dict.get("enabled", "1")),
-                                    "name": str(alias_dict.get("name", alias_name)),
-                                    "type": _extract_selected_option(
-                                        alias_dict.get("type"), default="host"
-                                    ),
-                                    "proto": _extract_selected_option(
-                                        alias_dict.get("proto"), default=""
-                                    ),
-                                    "interface": _extract_selected_option(
-                                        alias_dict.get("interface"), default=""
-                                    ),
-                                    "counters": str(alias_dict.get("counters", "1")),
-                                    "updatefreq": str(alias_dict.get("updatefreq", "")),
-                                    "content": "\n".join(merged_domains),
-                                    "description": str(
-                                        alias_dict.get("description", description)
-                                    ),
-                                }
-                            },
+                            json=_build_alias_set_item_payload(
+                                alias_dict,
+                                alias_name,
+                                merged_domains,
+                                default_type="host",
+                                default_description=description,
+                            ),
                         )
                         self._raise_for_status(upd_resp, f"alias/set_item/{uuid_val}")
                         created_aliases.append(alias_name)
@@ -460,6 +529,89 @@ class OPNsenseClient:
             "created_aliases": created_aliases,
         }
 
+    async def sync_youtube_domains_alias(
+        self,
+        extra_domains: list[str] | None = None,
+        *,
+        resolve_runtime_ips: bool = True,
+    ) -> dict[str, Any]:
+        """Merge observed `*.googlevideo.com` & YouTube hostnames into `gateway_youtube_domains`."""
+        desired_domains = normalize_youtube_alias_domains(extra_domains)
+        added_ips: set[str] = set()
+        missing_domains: list[str] = []
+        existing_entries: list[str] = []
+
+        async with self._create_http_client() as client:
+            uuid_resp = await client.get(
+                f"/api/firewall/alias/get_alias_uuid/{self._youtube_domains_alias}"
+            )
+            uuid_val: str | None = None
+            if uuid_resp.status_code == 200:
+                payload = uuid_resp.json()
+                if isinstance(payload, dict) and payload.get("uuid"):
+                    uuid_val = str(payload["uuid"])
+            if not uuid_val:
+                await self.ensure_youtube_aliases_exist()
+            uuid_val, alias_dict, existing_entries = await self._get_alias_uuid_and_item(
+                client, self._youtube_domains_alias
+            )
+            missing_domains = [d for d in desired_domains if d not in existing_entries]
+            if missing_domains:
+                merged_domains = list(dict.fromkeys([*existing_entries, *desired_domains]))
+                upd_resp = await client.post(
+                    f"/api/firewall/alias/set_item/{uuid_val}",
+                    json=_build_alias_set_item_payload(
+                        alias_dict,
+                        self._youtube_domains_alias,
+                        merged_domains,
+                        default_type="host",
+                        default_description=(
+                            "YouTube destination domains managed by Gateway Controller"
+                        ),
+                    ),
+                )
+                self._raise_for_status(upd_resp, f"alias/set_item/{uuid_val}")
+                reconf_resp = await client.post(
+                    "/api/firewall/alias/reconfigure", json={}
+                )
+                self._raise_for_status(reconf_resp, "alias/reconfigure")
+
+                if (
+                    resolve_runtime_ips
+                    and getattr(self._settings, "app_env", "") != "testing"
+                ):
+                    sem = asyncio.Semaphore(25)
+
+                    async def _resolve_host(hostname: str) -> list[str]:
+                        async with sem:
+                            try:
+                                infos = await asyncio.to_thread(
+                                    socket.getaddrinfo, hostname, 443, socket.AF_INET
+                                )
+                                return [str(info[4][0]) for info in infos if info[4]]
+                            except Exception:
+                                return []
+
+                    resolved_lists = await asyncio.gather(
+                        *[_resolve_host(h) for h in missing_domains]
+                    )
+                    for ip_list in resolved_lists:
+                        for resolved_ip in ip_list:
+                            added_ips.add(resolved_ip)
+                    for resolved_ip in sorted(added_ips):
+                        with suppress(Exception):
+                            await client.post(
+                                f"/api/firewall/alias_util/add/{self._youtube_domains_alias}",
+                                json={"address": resolved_ip},
+                            )
+
+        return {
+            "youtube_domains_alias": self._youtube_domains_alias,
+            "added_domains": missing_domains,
+            "added_ips": sorted(added_ips),
+            "total_domains": len(existing_entries) + len(missing_domains),
+        }
+
     async def list_youtube_blocked_ips(self) -> list[str]:
         """List IPv4 addresses currently in `gateway_youtube_blocked_devices`."""
         try:
@@ -470,19 +622,23 @@ class OPNsenseClient:
             raise
 
     async def add_ip_to_youtube_block_alias(self, ip: str) -> list[str]:
-        """Add an IPv4 address to `gateway_youtube_blocked_devices` (auto-creating if missing)."""
+        """Add an IPv4 address to `gateway_youtube_blocked_devices` and sever active states."""
         valid_ip = validate_ipv4_address(ip)
         try:
-            return await self.add_ip_to_block_alias(
+            ips = await self.add_ip_to_block_alias(
                 valid_ip, alias_name=self._youtube_block_alias
             )
         except OPNsenseClientError as exc:
             if exc.status_code in (400, 404):
                 await self.ensure_youtube_aliases_exist()
-                return await self.add_ip_to_block_alias(
+                ips = await self.add_ip_to_block_alias(
                     valid_ip, alias_name=self._youtube_block_alias
                 )
-            raise
+            else:
+                raise
+        with suppress(Exception):
+            await self.kill_states_for_ip(valid_ip)
+        return ips
 
     async def remove_ip_from_youtube_block_alias(self, ip: str) -> list[str]:
         """Remove an IPv4 address from `gateway_youtube_blocked_devices`."""

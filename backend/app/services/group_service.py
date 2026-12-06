@@ -1264,6 +1264,14 @@ async def block_group_youtube(
             ),
         ) from exc
 
+    states_killed_ips: list[str] = []
+    for ip in eligible_ips:
+        try:
+            await opnsense.kill_states_for_ip(ip)
+            states_killed_ips.append(ip)
+        except (OPNsenseClientError, httpx.HTTPError):
+            pass
+
     warnings: list[str] = []
     if skipped_protected:
         warnings.append(f"Skipped protected device(s): {', '.join(skipped_protected)}")
@@ -1300,7 +1308,7 @@ async def block_group_youtube(
         affected_ips=eligible_ips,
         skipped_protected_names=skipped_protected,
         skipped_no_ip_names=skipped_no_ip,
-        states_killed_ips=[],
+        states_killed_ips=states_killed_ips,
         warnings=warnings,
     )
 

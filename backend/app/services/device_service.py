@@ -1079,6 +1079,13 @@ async def block_device_youtube(
             detail=f"Failed to update OPNsense YouTube block alias: {exc}",
         ) from exc
 
+    states_killed = False
+    try:
+        await opnsense.kill_states_for_ip(target_ip)
+        states_killed = True
+    except (OPNsenseClientError, httpx.HTTPError):
+        states_killed = False
+
     dev.is_youtube_blocked = True
     dev.updated_at = utc_now()
     db.add(
@@ -1100,7 +1107,7 @@ async def block_device_youtube(
     return DeviceActionResponse(
         device=build_device_response(dev, settings, client_ip, groups=badges.get(dev.id, [])),
         action="youtube_block",
-        states_killed=False,
+        states_killed=states_killed,
         warning=None,
     )
 

@@ -11,7 +11,11 @@ from typing import Any
 from elastic_transport import TransportError
 from elasticsearch import AsyncElasticsearch, AuthenticationException, AuthorizationException
 
-from app.clients.opnsense import ServiceHealthStatus, validate_ipv4_address
+from app.clients.opnsense import (
+    ServiceHealthStatus,
+    validate_ipv4_address,
+    validate_youtube_alias_domain,
+)
 from app.config import Settings
 
 RFC1918_CIDRS: list[str] = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
@@ -2359,6 +2363,81 @@ def normalize_open_wan_port_sessions_response(
     }
 
 
+YOUTUBE_DNS_REGISTERED_DOMAINS: tuple[str, ...] = (
+    "googlevideo.com",
+    "youtube.com",
+    "ytimg.com",
+    "ggpht.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+)
+
+
+def build_observed_youtube_domains_query(
+    *,
+    window: str = "30d",
+    size: int = 350,
+    tz_name: str = "UTC",
+) -> dict[str, Any]:
+    """Build ES query discovering observed `*.googlevideo.com` and YouTube FQDNs."""
+    _, es_gte, _ = resolve_time_window(window)
+    safe_size = max(1, min(int(size), 500))
+    return {
+        "size": 0,
+        "query": {
+            "bool": {
+                "filter": [
+                    _build_timestamp_range_filter(
+                        es_gte, tz_name, round_to_minute=True
+                    ),
+                    {
+                        "bool": {
+                            "should": [
+                                {
+                                    "terms": {
+                                        "dns.question.registered_domain": list(
+                                            YOUTUBE_DNS_REGISTERED_DOMAINS
+                                        )
+                                    }
+                                },
+                                {"wildcard": {"dns.question.name": "*.googlevideo.com"}},
+                                {"wildcard": {"dns.question.name": "*.youtube.com"}},
+                                {"wildcard": {"dns.question.name": "*.ytimg.com"}},
+                                {"wildcard": {"dns.question.name": "*.ggpht.com"}},
+                            ],
+                            "minimum_should_match": 1,
+                        }
+                    },
+                ]
+            }
+        },
+        "aggs": {
+            "observed_domains": {
+                "terms": {
+                    "field": "dns.question.name",
+                    "size": safe_size,
+                }
+            }
+        },
+    }
+
+
+def extract_observed_youtube_domains(raw_es_response: dict[str, Any]) -> list[str]:
+    """Extract and validate unique YouTube/GoogleVideo hostnames from ES agg buckets."""
+    aggs = raw_es_response.get("aggregations") or {}
+    buckets = (aggs.get("observed_domains") or {}).get("buckets") or []
+    domains: list[str] = []
+    seen: set[str] = set()
+    for bucket in buckets:
+        if not isinstance(bucket, dict):
+            continue
+        validated = validate_youtube_alias_domain(str(bucket.get("key") or ""))
+        if validated and validated not in seen:
+            seen.add(validated)
+            domains.append(validated)
+    return domains
+
+
 class ElasticsearchServiceClient:
     """Async client wrapper for Elasticsearch 9.4.3 read-only operations."""
 
@@ -3095,6 +3174,43 @@ class ElasticsearchServiceClient:
                 target_value=target_value,
                 window=win_key,
             )
+        except (AuthenticationException, AuthorizationException) as exc:
+            raise ElasticsearchQueryError(
+                f"Elasticsearch authentication/authorization failed: {exc.message}",
+                status_code=403,
+            ) from exc
+        except (TransportError, Exception) as exc:
+            raise ElasticsearchQueryError(
+                f"Elasticsearch query failed: {exc.__class__.__name__}: {exc}",
+                status_code=503,
+            ) from exc
+        finally:
+            await client.close()
+
+    async def fetch_observed_youtube_domains(
+        self,
+        *,
+        window: str = "30d",
+        size: int = 350,
+    ) -> list[str]:
+        """Query Unbound DNS logs in ES for active YouTube/GoogleVideo CDN hostnames."""
+        win_key, _, _ = resolve_time_window(window)
+        body = build_observed_youtube_domains_query(
+            window=win_key,
+            size=size,
+            tz_name=self._tz,
+        )
+        target_pattern = ",".join(self._index_patterns)
+        client = self.create_es_client()
+        try:
+            resp = await client.search(
+                index=target_pattern,
+                body=body,
+                ignore_unavailable=True,
+                allow_no_indices=True,
+                request_cache=True,
+            )
+            return extract_observed_youtube_domains(dict(resp))
         except (AuthenticationException, AuthorizationException) as exc:
             raise ElasticsearchQueryError(
                 f"Elasticsearch authentication/authorization failed: {exc.message}",

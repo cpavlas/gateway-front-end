@@ -19,14 +19,19 @@ from app.clients.elasticsearch import (
     _extract_app_usage,
     _extract_geo_metadata,
     build_firewall_overview_query,
+    build_observed_youtube_domains_query,
+    extract_observed_youtube_domains,
     normalize_firewall_overview_response,
     normalize_open_wan_port_sessions_response,
 )
 from app.clients.opnsense import (
+    YOUTUBE_BLOCK_DOMAINS,
     OPNsenseClient,
     OPNsenseClientError,
     ServiceHealthStatus,
     extract_opnsense_version,
+    normalize_youtube_alias_domains,
+    validate_youtube_alias_domain,
 )
 from app.config import Settings
 from app.db import get_session_factory
@@ -1124,3 +1129,316 @@ async def test_phase19_1_es_client_enabled_apps_and_legacy_fallback(
         )
         assert ov.window == "30d"
         assert dv.window == "30d"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_phase19_2_bug_p19_006_youtube_kill_states_and_googlevideo_harvesting(
+    initialized_db: Settings,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify BUG-P19-006 fixes: YouTube kill_states, dynamic CDN sync & timer order."""
+    import socket as socket_mod
+
+    from app.services.device_service import block_device_youtube
+    from app.services.group_service import block_group_youtube
+    from app.services.schedule_service import reconcile_schedules_and_policies
+    from app.services.timer_service import (
+        TimerStartRequest,
+        cancel_override,
+        reconcile_expired_overrides,
+        start_group_override,
+    )
+
+    assert "redirector.googlevideo.com" in YOUTUBE_BLOCK_DOMAINS
+    assert "wide-youtube.l.google.com" in YOUTUBE_BLOCK_DOMAINS
+    assert validate_youtube_alias_domain(" RR2---SN-2ONX5C-5P.GoogleVideo.COM. ") == (
+        "rr2---sn-2onx5c-5p.googlevideo.com"
+    )
+    assert validate_youtube_alias_domain("not-youtube.example.com") is None
+    assert validate_youtube_alias_domain("bad host name.googlevideo.com") is None
+
+    merged_domains = normalize_youtube_alias_domains(
+        [
+            "rr2---sn-2onx5c-5p.googlevideo.com",
+            "evil.example.com",
+            "rr2---sn-2onx5c-5p.googlevideo.com",
+        ]
+    )
+    assert "rr2---sn-2onx5c-5p.googlevideo.com" in merged_domains
+    assert "evil.example.com" not in merged_domains
+
+    # 1. Verify ES observed YouTube/GoogleVideo query + extraction
+    obs_query = build_observed_youtube_domains_query(
+        window="30d", size=200, tz_name="America/Los_Angeles"
+    )
+    assert obs_query["aggs"]["observed_domains"]["terms"]["field"] == "dns.question.name"
+    extracted_obs = extract_observed_youtube_domains(
+        {
+            "aggregations": {
+                "observed_domains": {
+                    "buckets": [
+                        {"key": "rr2---sn-2onx5c-5p.googlevideo.com", "doc_count": 22},
+                        {"key": "rr4---sn-nx57ynz7.googlevideo.com", "doc_count": 10},
+                        {"key": "unrelated.example.org", "doc_count": 50},
+                    ]
+                }
+            }
+        }
+    )
+    assert extracted_obs == [
+        "rr2---sn-2onx5c-5p.googlevideo.com",
+        "rr4---sn-nx57ynz7.googlevideo.com",
+    ]
+
+    es_client = ElasticsearchServiceClient(test_settings)
+
+    class _MockObsEsClient:
+        async def search(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "aggregations": {
+                    "observed_domains": {
+                        "buckets": [
+                            {"key": "rr2---sn-2onx5c-5p.googlevideo.com", "doc_count": 15}
+                        ]
+                    }
+                }
+            }
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(es_client, "create_es_client", lambda: _MockObsEsClient())
+    fetched_domains = await es_client.fetch_observed_youtube_domains(window="30d")
+    assert fetched_domains == ["rr2---sn-2onx5c-5p.googlevideo.com"]
+
+    # 2. Verify OPNsense sync_youtube_domains_alias updates config + resolves runtime IPs
+    opn_base = test_settings.opnsense_base_url
+    alias_content_store: list[str] = ["youtube.com", "googlevideo.com"]
+    runtime_domain_ips: list[str] = []
+    yt_device_ips: set[str] = set()
+    wan_device_ips: set[str] = set()
+    event_order: list[str] = []
+    killed_ips: list[str] = []
+
+    respx.get(f"{opn_base}/api/firewall/alias/get_alias_uuid/gateway_youtube_domains").mock(
+        return_value=httpx.Response(200, json={"uuid": "yt-dom-uuid"})
+    )
+    respx.get(f"{opn_base}/api/firewall/alias/get_item/yt-dom-uuid").mock(
+        side_effect=lambda _req: httpx.Response(
+            200,
+            json={
+                "alias": {
+                    "enabled": "1",
+                    "name": "gateway_youtube_domains",
+                    "type": {"host": {"selected": 1}},
+                    "content": "\n".join(alias_content_store),
+                }
+            },
+        )
+    )
+
+    def _set_yt_domains(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode())
+        alias_content_store[:] = [
+            line.strip()
+            for line in str(body["alias"]["content"]).splitlines()
+            if line.strip()
+        ]
+        event_order.append("sync_yt_domains")
+        return httpx.Response(200, json={"result": "saved"})
+
+    def _add_yt_domain_ip(req: httpx.Request) -> httpx.Response:
+        addr = json.loads(req.content.decode())["address"]
+        runtime_domain_ips.append(addr)
+        return httpx.Response(200, json={"status": "done"})
+
+    respx.post(f"{opn_base}/api/firewall/alias/set_item/yt-dom-uuid").mock(side_effect=_set_yt_domains)
+    respx.post(f"{opn_base}/api/firewall/alias/reconfigure").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+    respx.post(f"{opn_base}/api/firewall/alias_util/add/gateway_youtube_domains").mock(
+        side_effect=_add_yt_domain_ip
+    )
+    respx.get(f"{opn_base}/api/firewall/alias_util/list/gateway_blocked_devices").mock(
+        side_effect=lambda _req: httpx.Response(
+            200, json={"rows": [{"ip": ip} for ip in sorted(wan_device_ips)]}
+        )
+    )
+    respx.post(f"{opn_base}/api/firewall/alias_util/add/gateway_blocked_devices").mock(
+        side_effect=lambda req: (
+            wan_device_ips.add(json.loads(req.content.decode())["address"]),
+            event_order.append("add_wan_block"),
+            httpx.Response(200, json={"status": "done"}),
+        )[-1]
+    )
+    respx.post(f"{opn_base}/api/firewall/alias_util/delete/gateway_blocked_devices").mock(
+        side_effect=lambda req: (
+            wan_device_ips.discard(json.loads(req.content.decode())["address"]),
+            event_order.append("del_wan_block"),
+            httpx.Response(200, json={"status": "done"}),
+        )[-1]
+    )
+    respx.get(f"{opn_base}/api/firewall/alias_util/list/gateway_youtube_blocked_devices").mock(
+        side_effect=lambda _req: httpx.Response(
+            200, json={"rows": [{"ip": ip} for ip in sorted(yt_device_ips)]}
+        )
+    )
+    respx.post(f"{opn_base}/api/firewall/alias_util/add/gateway_youtube_blocked_devices").mock(
+        side_effect=lambda req: (
+            yt_device_ips.add(json.loads(req.content.decode())["address"]),
+            event_order.append("add_yt_block"),
+            httpx.Response(200, json={"status": "done"}),
+        )[-1]
+    )
+    respx.post(f"{opn_base}/api/firewall/alias_util/delete/gateway_youtube_blocked_devices").mock(
+        side_effect=lambda req: (
+            yt_device_ips.discard(json.loads(req.content.decode())["address"]),
+            event_order.append("del_yt_block"),
+            httpx.Response(200, json={"status": "done"}),
+        )[-1]
+    )
+    respx.post(f"{opn_base}/api/diagnostics/firewall/kill_states").mock(
+        side_effect=lambda req: (
+            killed_ips.append(json.loads(req.content.decode())["filter"]),
+            event_order.append(f"kill_states:{json.loads(req.content.decode())['filter']}"),
+            httpx.Response(200, json={"result": "ok", "dropped": 4}),
+        )[-1]
+    )
+
+    monkeypatch.setattr(
+        socket_mod,
+        "getaddrinfo",
+        lambda host, port, *_args, **_kwargs: [
+            (socket_mod.AF_INET, socket_mod.SOCK_STREAM, 6, "", ("173.194.56.226", 443))
+        ]
+        if "googlevideo.com" in str(host)
+        else [],
+    )
+    prod_like_settings = test_settings.model_copy(update={"app_env": "production"})
+    opn_prod = OPNsenseClient(prod_like_settings)
+    sync_res = await opn_prod.sync_youtube_domains_alias(fetched_domains, resolve_runtime_ips=True)
+    assert "rr2---sn-2onx5c-5p.googlevideo.com" in sync_res["added_domains"]
+    assert "173.194.56.226" in sync_res["added_ips"]
+    assert "173.194.56.226" in runtime_domain_ips
+    # Second sync when nothing new is missing should be a clean no-op
+    sync_noop = await opn_prod.sync_youtube_domains_alias(fetched_domains, resolve_runtime_ips=True)
+    assert sync_noop["added_domains"] == []
+
+    # 3. Verify block_device_youtube, block_group_youtube, Bonus Timer start/expiry & kill order
+    session_factory = get_session_factory(initialized_db)
+    async with session_factory() as session:
+        tv = Device(
+            mac_address="aa:bb:cc:19:02:44",
+            ipv4_address="192.168.1.244",
+            hostname="SmartTV-LivingRoom",
+            is_online=True,
+        )
+        session.add(tv)
+        await session.flush()
+        grp = DeviceGroup(
+            name="Kids-Media",
+            color_badge="indigo",
+            icon="tv",
+            daily_youtube_limit_minutes=60,
+        )
+        session.add(grp)
+        await session.flush()
+        session.add(DeviceGroupMembership(group_id=grp.id, device_id=tv.id))
+        await session.commit()
+        tv_id = tv.id
+        grp_id = grp.id
+
+        # Device-level YouTube block kills states immediately
+        dev_res = await block_device_youtube(
+            session, opn_prod, prod_like_settings, tv_id, actor="admin"
+        )
+        assert dev_res.states_killed is True
+        assert "192.168.1.244" in killed_ips
+        assert "192.168.1.244" in yt_device_ips
+
+        # Group-level YouTube block also returns killed IPs
+        grp_res = await block_group_youtube(
+            session, opn_prod, prod_like_settings, grp_id, actor="admin"
+        )
+        assert grp_res.states_killed_ips == ["192.168.1.244"]
+
+        # Starting a Bonus Timer on the YouTube-blocked group immediately removes YouTube block
+        now = utc_now()
+        ov = await start_group_override(
+            session,
+            opn_prod,
+            prod_like_settings,
+            grp_id,
+            TimerStartRequest(mode="bonus", duration_minutes=15),
+            actor="admin",
+            now_utc=now,
+        )
+        tv_during_bonus = await session.get(Device, tv_id)
+        assert tv_during_bonus is not None and tv_during_bonus.is_youtube_blocked is False
+        assert "192.168.1.244" not in yt_device_ips
+
+        # Cancel bonus timer with revert_state=True while quota is exceeded -> re-enforces YT block
+        event_order.clear()
+        class _QuotaEs:
+            async def fetch_group_analytics(self, **_kwargs: Any) -> dict[str, Any]:
+                return {"application_usage": [{"app_key": "youtube", "active_minutes": 70}]}
+
+            async def fetch_observed_youtube_domains(self, **_kwargs: Any) -> list[str]:
+                return ["rr4---sn-nx57ynz7.googlevideo.com"]
+
+        # Simulate natural timer expiration past expires_at and reconcile
+        ov_row = await session.get(TemporaryOverride, ov.id)
+        assert ov_row is not None
+        ov_row.is_active = True
+        ov_row.expires_at = now - timedelta(minutes=1)
+        await session.commit()
+
+        await reconcile_expired_overrides(session, opn_prod, prod_like_settings, now_utc=now)
+        # Simulate pre-unblock WAN state when quota reconcile runs right after expiry
+        wan_device_ips.add("192.168.1.244")
+        tv_mid = await session.get(Device, tv_id)
+        assert tv_mid is not None
+        tv_mid.is_blocked = True
+        await session.commit()
+        # Verify quota reconcile runs YT block + kill_states BEFORE WAN unblock
+        event_order.clear()
+        await reconcile_schedules_and_policies(
+            session,
+            opn_prod,
+            prod_like_settings,
+            now_utc=now,
+            es_client=_QuotaEs(),  # type: ignore[arg-type]
+            group_today_youtube_minutes={grp_id: 70},
+        )
+        assert "rr4---sn-nx57ynz7.googlevideo.com" in alias_content_store
+        assert "192.168.1.244" in yt_device_ips
+        assert "192.168.1.244" not in wan_device_ips
+        assert event_order.index("add_yt_block") < event_order.index("del_wan_block")
+        assert event_order.index("kill_states:192.168.1.244") < event_order.index("del_wan_block")
+        tv_after_exp = await session.get(Device, tv_id)
+        assert tv_after_exp is not None
+        assert tv_after_exp.is_youtube_blocked is True
+        assert tv_after_exp.is_blocked is False
+
+        # Cancel path also executes cleanly
+        ov2 = await start_group_override(
+            session,
+            opn_prod,
+            prod_like_settings,
+            grp_id,
+            TimerStartRequest(mode="pause", duration_minutes=10),
+            actor="admin",
+            now_utc=now,
+        )
+        cancel_res = await cancel_override(
+            session,
+            opn_prod,
+            prod_like_settings,
+            ov2.id,
+            actor="admin",
+            revert_state=True,
+            now_utc=now,
+        )
+        assert cancel_res.reverted_state is True
