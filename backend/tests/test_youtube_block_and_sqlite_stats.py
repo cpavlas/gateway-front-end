@@ -176,6 +176,9 @@ async def test_device_and_group_youtube_blocking_and_sqlite_health(
             200, json={"rows": [{"ip": ip} for ip in sorted(yt_blocked)]}
         )
     )
+    respx.post(f"{base}/api/diagnostics/firewall/kill_states").mock(
+        return_value=httpx.Response(200, json={"result": "ok", "dropped": 2})
+    )
     respx.get(f"{es_base}/_cluster/health").mock(
         return_value=httpx.Response(
             200,

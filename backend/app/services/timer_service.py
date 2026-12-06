@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -17,6 +18,7 @@ from app.models import (
     AuditLog,
     Device,
     DeviceGroup,
+    DeviceGroupMembership,
     TemporaryOverride,
     normalize_override_mode,
     utc_now,
@@ -522,6 +524,15 @@ async def start_device_override(
             actor=f"timer ({actor})",
             client_ip=client_ip,
         )
+        if action_res.device.ipv4_address:
+            with suppress(Exception):
+                await opnsense.remove_ip_from_youtube_block_alias(
+                    action_res.device.ipv4_address
+                )
+        dev_row = await db.get(Device, device_id)
+        if dev_row is not None and dev_row.is_youtube_blocked:
+            dev_row.is_youtube_blocked = False
+            dev_row.updated_at = now_aware
 
     await cancel_active_overrides_for_device(db, device_id, now_aware)
     target_addr = action_res.device.ipv4_address or action_res.device.mac_address
@@ -588,6 +599,26 @@ async def start_group_override(
             actor=f"timer ({actor})",
             client_ip=client_ip,
         )
+        member_devs = list(
+            (
+                await db.execute(
+                    select(Device)
+                    .join(DeviceGroupMembership, DeviceGroupMembership.device_id == Device.id)
+                    .where(DeviceGroupMembership.group_id == group_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for member in member_devs:
+            if member.ipv4_address and (
+                member.is_youtube_blocked or action_res.group.daily_youtube_limit_minutes
+            ):
+                with suppress(Exception):
+                    await opnsense.remove_ip_from_youtube_block_alias(member.ipv4_address)
+            if member.is_youtube_blocked:
+                member.is_youtube_blocked = False
+                member.updated_at = now_aware
 
     await cancel_active_overrides_for_group(db, group_id, now_aware)
     override, audit = _create_override_and_audit_objects(
@@ -711,6 +742,13 @@ async def cancel_override(
     )
     db.add(audit)
     await db.commit()
+    if reverted:
+        from app.services.schedule_service import reconcile_schedules_and_policies
+
+        with suppress(Exception):
+            await reconcile_schedules_and_policies(
+                db, opnsense, settings, now_utc=now_aware
+            )
     return resp
 
 

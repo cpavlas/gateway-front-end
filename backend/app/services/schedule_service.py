@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -1283,54 +1284,8 @@ async def reconcile_schedules_and_policies(
             logger.warning(err)
             summary.errors.append(err)
 
-    # 2. Enforce unblocks required by policy (e.g. schedule window ended or bonus timer active)
-    for dev, decision in to_unblock:
-        dev_ip = dev.ipv4_address
-        dev_id = dev.id
-        try:
-            if dev_ip and dev_ip in current_alias_ips:
-                await opnsense.remove_ip_from_block_alias(dev_ip)
-            dev.is_blocked = False
-            if dev_ip:
-                summary.newly_unblocked_ips.append(dev_ip)
-            db.add(
-                AuditLog(
-                    actor="schedule",
-                    action=f"policy_unblock_{decision.reason}",
-                    target=f"device:{dev_id} ({dev_ip or 'no-ip'})",
-                    status="success",
-                    details=f"Restored internet access ({decision.reason}).",
-                )
-            )
-            await db.commit()
-        except Exception as exc:
-            await db.rollback()
-            err = f"Failed to unblock device #{dev_id} ({dev_ip}): {exc}"
-            logger.warning(err)
-            summary.errors.append(err)
-
-    # 3. Clean up stale DHCP IP drift entries from OPNsense alias
-    for stale_ip in drift_ips:
-        try:
-            await opnsense.remove_ip_from_block_alias(stale_ip)
-            summary.ip_drift_swaps.append(stale_ip)
-            db.add(
-                AuditLog(
-                    actor="system_reconcile",
-                    action="dhcp_ip_drift_cleanup",
-                    target=stale_ip,
-                    status="success",
-                    details=f"Removed stale/drifted IP {stale_ip} from OPNsense block alias.",
-                )
-            )
-            await db.commit()
-        except Exception as exc:
-            await db.rollback()
-            err = f"Failed to remove drifted IP {stale_ip}: {exc}"
-            logger.warning(err)
-            summary.errors.append(err)
-
-    # 4. Enforce YouTube-only schedules and group daily YouTube quotas
+    # 2. Enforce YouTube-only schedules, quotas & CDN domains BEFORE general unblocks so expiring
+    # Bonus Timers never leave an unblocked gap without state termination.
     all_groups = list((await db.execute(select(DeviceGroup))).scalars().all())
     all_memberships = list(
         (await db.execute(select(DeviceGroupMembership))).scalars().all()
@@ -1370,6 +1325,29 @@ async def reconcile_schedules_and_policies(
         )
     )
     if has_youtube_rules:
+        yt_domains_expanded = False
+        es_key = settings.elasticsearch_api_key.get_secret_value().strip()
+        active_es = es_client
+        if (
+            active_es is None
+            and settings.app_env != "testing"
+            and es_key not in ("", "changeme")
+        ):
+            from app.clients.elasticsearch import ElasticsearchServiceClient
+
+            active_es = ElasticsearchServiceClient(settings)
+
+        if active_es is not None and hasattr(active_es, "fetch_observed_youtube_domains"):
+            observed_domains: list[str] = []
+            with suppress(Exception):
+                observed_domains = await active_es.fetch_observed_youtube_domains(
+                    window="30d"
+                )
+            with suppress(Exception):
+                sync_res = await opnsense.sync_youtube_domains_alias(observed_domains)
+                if sync_res.get("added_domains") or sync_res.get("added_ips"):
+                    yt_domains_expanded = True
+
         try:
             current_yt_alias_ips = set(await opnsense.list_youtube_blocked_ips())
         except (OPNsenseClientError, httpx.HTTPError) as exc:
@@ -1393,6 +1371,10 @@ async def reconcile_schedules_and_policies(
                 youtube_quota_map=youtube_quota_map,
                 quota_managed_device_ids=quota_managed_device_ids,
             )
+            killed_yt_ips: set[str] = set()
+            unblock_yt_ips = {
+                dev.ipv4_address for dev in to_yt_unblock if dev.ipv4_address
+            }
             for dev, yt_sched in to_yt_block:
                 dev_ip = dev.ipv4_address
                 dev_id = dev.id
@@ -1400,6 +1382,7 @@ async def reconcile_schedules_and_policies(
                     continue
                 try:
                     await opnsense.add_ip_to_youtube_block_alias(dev_ip)
+                    killed_yt_ips.add(dev_ip)
                     dev.is_youtube_blocked = True
                     db.add(
                         AuditLog(
@@ -1418,6 +1401,14 @@ async def reconcile_schedules_and_policies(
                     err = f"Failed to block YouTube for device #{dev_id} ({dev_ip}): {exc}"
                     logger.warning(err)
                     summary.errors.append(err)
+
+            if yt_domains_expanded:
+                for blocked_ip in sorted(current_yt_alias_ips):
+                    if blocked_ip in killed_yt_ips or blocked_ip in unblock_yt_ips:
+                        continue
+                    with suppress(Exception):
+                        await opnsense.kill_states_for_ip(blocked_ip)
+                        killed_yt_ips.add(blocked_ip)
 
             for dev in to_yt_unblock:
                 dev_ip = dev.ipv4_address
@@ -1443,6 +1434,53 @@ async def reconcile_schedules_and_policies(
                     err = f"Failed to unblock YouTube for device #{dev_id} ({dev_ip}): {exc}"
                     logger.warning(err)
                     summary.errors.append(err)
+
+    # 3. Enforce general internet unblocks required by policy (schedule end or bonus timer)
+    for dev, decision in to_unblock:
+        dev_ip = dev.ipv4_address
+        dev_id = dev.id
+        try:
+            if dev_ip and dev_ip in current_alias_ips:
+                await opnsense.remove_ip_from_block_alias(dev_ip)
+            dev.is_blocked = False
+            if dev_ip:
+                summary.newly_unblocked_ips.append(dev_ip)
+            db.add(
+                AuditLog(
+                    actor="schedule",
+                    action=f"policy_unblock_{decision.reason}",
+                    target=f"device:{dev_id} ({dev_ip or 'no-ip'})",
+                    status="success",
+                    details=f"Restored internet access ({decision.reason}).",
+                )
+            )
+            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            err = f"Failed to unblock device #{dev_id} ({dev_ip}): {exc}"
+            logger.warning(err)
+            summary.errors.append(err)
+
+    # 4. Clean up stale DHCP IP drift entries from OPNsense alias
+    for stale_ip in drift_ips:
+        try:
+            await opnsense.remove_ip_from_block_alias(stale_ip)
+            summary.ip_drift_swaps.append(stale_ip)
+            db.add(
+                AuditLog(
+                    actor="system_reconcile",
+                    action="dhcp_ip_drift_cleanup",
+                    target=stale_ip,
+                    status="success",
+                    details=f"Removed stale/drifted IP {stale_ip} from OPNsense block alias.",
+                )
+            )
+            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            err = f"Failed to remove drifted IP {stale_ip}: {exc}"
+            logger.warning(err)
+            summary.errors.append(err)
 
     summary.blocked_count = len(summary.newly_blocked_ips)
     summary.unblocked_count = len(summary.newly_unblocked_ips)
