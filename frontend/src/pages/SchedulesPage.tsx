@@ -9,6 +9,7 @@ import {
   Clock,
   Copy,
   Edit2,
+  Gamepad2,
   Laptop,
   Moon,
   PauseCircle,
@@ -410,7 +411,9 @@ export const SchedulesPage: React.FC<SchedulesPageProps> = ({
                             className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
                               rule.block_mode === 'youtube'
                                 ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
-                                : 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                                : rule.block_mode && rule.block_mode !== 'internet'
+                                  ? 'border-sky-500/40 bg-sky-500/15 text-sky-200'
+                                  : 'border-rose-500/30 bg-rose-500/10 text-rose-200'
                             }`}
                           >
                             {rule.block_mode === 'youtube' ? (
@@ -420,6 +423,14 @@ export const SchedulesPage: React.FC<SchedulesPageProps> = ({
                                   testId={`schedule-yt-icon-${rule.id}`}
                                 />
                                 <span>YouTube Only</span>
+                              </>
+                            ) : rule.block_mode && rule.block_mode !== 'internet' ? (
+                              <>
+                                <Gamepad2 className="h-3 w-3 text-sky-300" aria-hidden="true" />
+                                <span>
+                                  {rule.block_mode.charAt(0).toUpperCase()}
+                                  {rule.block_mode.slice(1)} Only
+                                </span>
                               </>
                             ) : (
                               <span>Full Internet</span>

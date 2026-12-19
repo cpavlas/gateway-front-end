@@ -14,6 +14,7 @@ import {
   ChevronRight,
   Edit2,
   Filter,
+  Gamepad2,
   Globe,
   Laptop,
   Lock,
@@ -352,13 +353,50 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     },
   })
 
+  const groupAppToggleMutation = useMutation({
+    mutationFn: async ({
+      group,
+      appKey,
+      action,
+    }: {
+      group: GroupItem
+      appKey: string
+      action: 'block' | 'unblock'
+    }) => {
+      setPendingGroupActionId(group.id)
+      try {
+        if (action === 'block') {
+          return await apiClient.blockGroupApp(group.id, appKey)
+        }
+        return await apiClient.unblockGroupApp(group.id, appKey)
+      } finally {
+        setPendingGroupActionId(null)
+      }
+    },
+    onSuccess: async () => {
+      setBannerMessage(null)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['groups'] }),
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+      ])
+    },
+    onError: (err: unknown) => {
+      setBannerMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to change group application state.',
+      })
+    },
+  })
+
   const deviceTimerMutation = useMutation({
     mutationFn: ({ deviceId, payload }: { deviceId: number; payload: TimerStartPayload }) =>
       apiClient.startDeviceTimer(deviceId, payload),
-    onSuccess: () => {
+    onSuccess: async () => {
       setBannerMessage(null)
-      void queryClient.invalidateQueries({ queryKey: ['devices'] })
-      void queryClient.invalidateQueries({ queryKey: ['groups'] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+        queryClient.invalidateQueries({ queryKey: ['groups'] }),
+      ])
     },
     onError: (err: unknown) => {
       setBannerMessage({
@@ -371,10 +409,12 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const groupTimerMutation = useMutation({
     mutationFn: ({ groupId, payload }: { groupId: number; payload: TimerStartPayload }) =>
       apiClient.startGroupTimer(groupId, payload),
-    onSuccess: () => {
+    onSuccess: async () => {
       setBannerMessage(null)
-      void queryClient.invalidateQueries({ queryKey: ['groups'] })
-      void queryClient.invalidateQueries({ queryKey: ['devices'] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['groups'] }),
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+      ])
     },
     onError: (err: unknown) => {
       setBannerMessage({
@@ -386,10 +426,12 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
 
   const cancelTimerMutation = useMutation({
     mutationFn: (overrideId: number) => apiClient.cancelTimer(overrideId, true),
-    onSuccess: () => {
+    onSuccess: async () => {
       setBannerMessage(null)
-      void queryClient.invalidateQueries({ queryKey: ['devices'] })
-      void queryClient.invalidateQueries({ queryKey: ['groups'] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+        queryClient.invalidateQueries({ queryKey: ['groups'] }),
+      ])
     },
     onError: (err: unknown) => {
       setBannerMessage({
@@ -840,6 +882,83 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                               )}
                             </div>
                           )}
+                        {(grp.app_policies ?? [])
+                          .filter((p) => p.is_enabled && p.app_key !== 'youtube')
+                          .map((p) => {
+                            const isAppBlocked =
+                              p.effective_status === 'blocked' ||
+                              p.effective_status === 'partially_blocked'
+                            const statusLabel = isAppBlocked
+                              ? p.block_reason === 'manual' || p.is_manually_blocked
+                                ? 'Disabled'
+                                : p.block_reason === 'quota'
+                                  ? 'Quota Reached'
+                                  : p.block_reason === 'schedule'
+                                    ? 'Schedule'
+                                    : 'Blocked'
+                              : p.is_bonus_active
+                                ? 'Bonus'
+                                : p.is_quota_bypassed && p.is_quota_reached
+                                  ? 'Override'
+                                  : null
+                            const isOverrideAllowed =
+                              !isAppBlocked &&
+                              Boolean(
+                                p.is_bonus_active ||
+                                  (p.is_quota_bypassed && p.is_quota_reached),
+                              )
+                            return (
+                              <div
+                                key={p.app_key}
+                                data-testid={`group-app-pill-${grp.id}-${p.app_key}`}
+                                className={`mt-2 mr-1.5 inline-flex flex-wrap items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                                  isAppBlocked
+                                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                                    : isOverrideAllowed
+                                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                                      : 'border-sky-500/35 bg-sky-500/10 text-sky-200'
+                                }`}
+                              >
+                                <Gamepad2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span className="font-mono">
+                                  {p.display_name}: {p.today_minutes}m
+                                  {p.daily_limit_minutes != null && p.daily_limit_minutes > 0
+                                    ? ` / ${p.daily_limit_minutes}m`
+                                    : ''}
+                                </span>
+                                {statusLabel && (
+                                  <span
+                                    className={`rounded px-1 text-[10px] font-bold uppercase ${
+                                      isAppBlocked
+                                        ? 'bg-rose-500/25 text-rose-100'
+                                        : 'bg-emerald-500/25 text-emerald-100'
+                                    }`}
+                                  >
+                                    {statusLabel}
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  data-testid={`group-app-toggle-${grp.id}-${p.app_key}`}
+                                  disabled={isGroupBusy}
+                                  onClick={() =>
+                                    groupAppToggleMutation.mutate({
+                                      group: grp,
+                                      appKey: p.app_key,
+                                      action: isAppBlocked ? 'unblock' : 'block',
+                                    })
+                                  }
+                                  className={`ml-0.5 rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase transition cursor-pointer ${
+                                    isAppBlocked
+                                      ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30'
+                                      : 'border-slate-500/40 bg-slate-900/70 text-slate-200 hover:bg-rose-500/25 hover:border-rose-400/40 hover:text-rose-100'
+                                  }`}
+                                >
+                                  {isAppBlocked ? 'Enable' : 'Disable'}
+                                </button>
+                              </div>
+                            )
+                          })}
                       </div>
 
                       <div className="mt-3 flex flex-nowrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3">

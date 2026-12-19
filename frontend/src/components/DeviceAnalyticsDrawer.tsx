@@ -121,11 +121,13 @@ export const DeviceAnalyticsDrawer: React.FC<DeviceAnalyticsDrawerProps> = ({
         ? apiClient.blockDeviceYoutube(deviceId)
         : apiClient.unblockDeviceYoutube(deviceId)
     },
-    onSuccess: () => {
+    onSuccess: async () => {
       setActionBanner(null)
-      void queryClient.invalidateQueries({ queryKey: ['devices'] })
-      void queryClient.invalidateQueries({ queryKey: ['groups'] })
-      void queryClient.invalidateQueries({ queryKey: ['deviceAnalytics', deviceId] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+        queryClient.invalidateQueries({ queryKey: ['groups'] }),
+        queryClient.invalidateQueries({ queryKey: ['deviceAnalytics', deviceId] }),
+      ])
     },
     onError: (err: unknown) => {
       setActionBanner(
@@ -139,11 +141,13 @@ export const DeviceAnalyticsDrawer: React.FC<DeviceAnalyticsDrawerProps> = ({
       if (!deviceId) throw new Error('No device selected')
       return apiClient.startDeviceTimer(deviceId, payload)
     },
-    onSuccess: () => {
+    onSuccess: async () => {
       setActionBanner(null)
-      void queryClient.invalidateQueries({ queryKey: ['devices'] })
-      void queryClient.invalidateQueries({ queryKey: ['groups'] })
-      void queryClient.invalidateQueries({ queryKey: ['deviceAnalytics', deviceId] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+        queryClient.invalidateQueries({ queryKey: ['groups'] }),
+        queryClient.invalidateQueries({ queryKey: ['deviceAnalytics', deviceId] }),
+      ])
     },
     onError: (err: unknown) => {
       setActionBanner(
@@ -154,11 +158,13 @@ export const DeviceAnalyticsDrawer: React.FC<DeviceAnalyticsDrawerProps> = ({
 
   const cancelTimerMutation = useMutation({
     mutationFn: (overrideId: number) => apiClient.cancelTimer(overrideId, true),
-    onSuccess: () => {
+    onSuccess: async () => {
       setActionBanner(null)
-      void queryClient.invalidateQueries({ queryKey: ['devices'] })
-      void queryClient.invalidateQueries({ queryKey: ['groups'] })
-      void queryClient.invalidateQueries({ queryKey: ['deviceAnalytics', deviceId] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+        queryClient.invalidateQueries({ queryKey: ['groups'] }),
+        queryClient.invalidateQueries({ queryKey: ['deviceAnalytics', deviceId] }),
+      ])
     },
     onError: (err: unknown) => {
       setActionBanner(
@@ -201,6 +207,7 @@ export const DeviceAnalyticsDrawer: React.FC<DeviceAnalyticsDrawerProps> = ({
   const appUsage: AppUsageItem[] = analytics?.application_usage ?? [
     { app_key: 'youtube', display_name: 'YouTube', active_minutes: 0, event_count: 0, dns_queries: 0, bytes: 0, last_active_at: null },
     { app_key: 'plex', display_name: 'Plex', active_minutes: 0, event_count: 0, dns_queries: 0, bytes: 0, last_active_at: null },
+    { app_key: 'roblox', display_name: 'Roblox', active_minutes: 0, event_count: 0, dns_queries: 0, bytes: 0, last_active_at: null },
     { app_key: 'netflix', display_name: 'Netflix', active_minutes: 0, event_count: 0, dns_queries: 0, bytes: 0, last_active_at: null },
     { app_key: 'disney_plus', display_name: 'Disney+', active_minutes: 0, event_count: 0, dns_queries: 0, bytes: 0, last_active_at: null },
     { app_key: 'twitch', display_name: 'Twitch', active_minutes: 0, event_count: 0, dns_queries: 0, bytes: 0, last_active_at: null },
@@ -531,7 +538,9 @@ export const DeviceAnalyticsDrawer: React.FC<DeviceAnalyticsDrawerProps> = ({
                         ? 'text-rose-400'
                         : isPlex
                           ? 'text-amber-400'
-                          : app.app_key === 'netflix'
+                          : app.app_key === 'roblox'
+                            ? 'text-sky-400'
+                            : app.app_key === 'netflix'
                             ? 'text-red-400'
                             : app.app_key === 'disney_plus'
                               ? 'text-cyan-400'

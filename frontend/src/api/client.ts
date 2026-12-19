@@ -6,7 +6,7 @@ export type DeviceStatusFilter =
   | 'protected'
   | 'unassigned'
   | 'archived'
-export type ScheduleBlockMode = 'internet' | 'youtube'
+export type ScheduleBlockMode = 'internet' | 'youtube' | 'roblox' | (string & {})
 export type TimeWindow = 'today' | '1h' | '24h' | '7d' | '30d'
 export type GroupColor = 'indigo' | 'emerald' | 'amber' | 'rose' | 'cyan' | 'violet' | 'slate'
 export type GroupAccessStatus = 'empty' | 'allowed' | 'partially_blocked' | 'blocked'
@@ -359,6 +359,42 @@ export interface DeviceActionResponse {
   warning: string | null
 }
 
+export interface ControllableAppMeta {
+  app_key: string
+  display_name: string
+  show_global_quick_toggle: boolean
+  devices_alias?: string
+  domains_alias?: string
+  asns_alias?: string | null
+  default_asns?: string[]
+}
+
+export interface ControllableAppsResponse {
+  apps: ControllableAppMeta[]
+}
+
+export interface GroupAppPolicyInput {
+  app_key: string
+  is_enabled: boolean
+  daily_limit_minutes?: number | null
+  is_manually_blocked?: boolean
+}
+
+export interface GroupAppPolicyView {
+  app_key: string
+  display_name: string
+  is_enabled: boolean
+  daily_limit_minutes?: number | null
+  today_minutes: number
+  is_quota_reached: boolean
+  is_manually_blocked: boolean
+  is_schedule_blocked: boolean
+  is_quota_bypassed?: boolean
+  is_bonus_active?: boolean
+  effective_status: GroupAccessStatus
+  block_reason?: string | null
+}
+
 export interface GroupItem {
   id: number
   name: string
@@ -371,6 +407,7 @@ export interface GroupItem {
   daily_youtube_limit_minutes?: number | null
   today_youtube_minutes?: number
   is_youtube_quota_reached?: boolean
+  app_policies?: GroupAppPolicyView[]
   total_devices: number
   online_devices: number
   blocked_devices: number
@@ -395,6 +432,7 @@ export interface GroupCreatePayload {
   icon?: string
   device_ids?: number[]
   daily_youtube_limit_minutes?: number | null
+  app_policies?: GroupAppPolicyInput[]
 }
 
 export interface GroupUpdatePayload {
@@ -404,11 +442,12 @@ export interface GroupUpdatePayload {
   icon?: string
   device_ids?: number[]
   daily_youtube_limit_minutes?: number | null
+  app_policies?: GroupAppPolicyInput[]
 }
 
 export interface GroupBulkActionResponse {
   group: GroupItem
-  action: 'block' | 'unblock' | 'youtube_block' | 'youtube_unblock'
+  action: 'block' | 'unblock' | 'youtube_block' | 'youtube_unblock' | 'app_block' | 'app_unblock'
   affected_device_ids: number[]
   affected_ips: string[]
   skipped_protected_names: string[]
@@ -449,6 +488,7 @@ export interface PlexActiveSessionItem {
 export type AppUsageKey =
   | 'youtube'
   | 'plex'
+  | 'roblox'
   | 'netflix'
   | 'disney_plus'
   | 'twitch'
@@ -464,6 +504,7 @@ export const ALL_TELEMETRY_APPS: ReadonlyArray<{
 }> = [
   { key: 'youtube', label: 'YouTube', colorClass: 'text-rose-400' },
   { key: 'plex', label: 'Plex', colorClass: 'text-amber-400' },
+  { key: 'roblox', label: 'Roblox', colorClass: 'text-sky-400' },
   { key: 'netflix', label: 'Netflix', colorClass: 'text-red-400' },
   { key: 'disney_plus', label: 'Disney+', colorClass: 'text-cyan-400' },
   { key: 'twitch', label: 'Twitch', colorClass: 'text-violet-400' },
@@ -1250,6 +1291,26 @@ export const apiClient = {
   unblockGroupYoutube(groupId: number): Promise<GroupBulkActionResponse> {
     return requestJson<GroupBulkActionResponse>(`/api/v1/groups/${groupId}/youtube/unblock`, {
       method: 'POST',
+    })
+  },
+
+  blockGroupApp(groupId: number, appKey: string): Promise<GroupBulkActionResponse> {
+    return requestJson<GroupBulkActionResponse>(
+      `/api/v1/groups/${groupId}/apps/${encodeURIComponent(appKey)}/block`,
+      { method: 'POST' },
+    )
+  },
+
+  unblockGroupApp(groupId: number, appKey: string): Promise<GroupBulkActionResponse> {
+    return requestJson<GroupBulkActionResponse>(
+      `/api/v1/groups/${groupId}/apps/${encodeURIComponent(appKey)}/unblock`,
+      { method: 'POST' },
+    )
+  },
+
+  getControllableApps(): Promise<ControllableAppsResponse> {
+    return requestJson<ControllableAppsResponse>('/api/v1/system/controllable-apps', {
+      method: 'GET',
     })
   },
 

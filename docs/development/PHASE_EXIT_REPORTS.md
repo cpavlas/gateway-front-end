@@ -717,6 +717,36 @@ At the completion of every phase (before Git check-in and unlocking the next pha
 - **Finding (`BUG-P19-004`):** Expanding `_APP_USAGE_CATALOG` from 2 apps to 9 apps multiplied two nested `fixed_interval: "5m"` `date_histogram` aggregations (`8,640` slots per series over `30d`) across 9 filter buckets × per-device `terms` (`depth_first` default), exceeding Elasticsearch's `65,536` `search.max_buckets` limit on `30d` queries while `build_open_wan_port_sessions_query()` had already adopted `15m`/`30m` adaptive slots in Phase 14. Aligning `app_usage` slot granularity, `breadth_first` pruning, and `enabled_apps` scoping eliminated both the bucket explosion and redundant work while keeping all query tuning application-side.
 - **Release Sign-Off (`v1.3.1`):** Live UI verification of `30d` Analytics at `http://localhost:8080` passed user review prior to committing `v1.3.1`, merging `--no-ff` to `main`, and tagging release **`v1.3.1`**.
 
+---
+
+## Phase 20 Exit Analysis & Unplanned-Information Retrospective (`v1.3.3` — 2026-12-19)
+
+### 1. Phase 20 Deliverables & Quality Gate Summary
+- **Deliverables Completed (`FB-P20-001`, `FB-P20-002`):**
+  1. **`FB-P20-001` — Extensible Group Application Controls & Roblox Tracker (`backend/app/core/app_registry.py`, `models/__init__.py`, `db/__init__.py`, `clients/elasticsearch.py`, `clients/opnsense.py`, `services/group_service.py`, `services/schedule_service.py`, `services/timer_service.py`, `services/audit_and_backup_service.py`, `api/groups.py`, `api/system.py`, `docs/API_KEYS_SETUP.md`, `GroupFormModal.tsx`, `DevicesPage.tsx`, `ScheduleFormModal.tsx`, `SchedulesPage.tsx`, `WeeklyScheduleTimeline.tsx`, `AnalyticsPage.tsx`, `DeviceAnalyticsDrawer.tsx`, `GroupAnalyticsDrawer.tsx`):**
+     - Implemented a declarative **App Control Registry** (`ControllableAppSpec`, `CONTROLLABLE_APP_REGISTRY` with `youtube` and `roblox`, plus per-event-loop `get_policy_reconcile_lock()`) backed by normalized SQLite tables (`group_app_policies` with non-destructive `quota_bypassed_date` `ALTER TABLE` migration, and `device_app_states`).
+     - Added calibrated **Roblox** Elasticsearch active-gameplay telemetry (`AS22697` `pass` + `rbxcdn.com` + active gameplay/asset domains while excluding 9 idle launcher/browser noise domains, `min_slot_docs = 5`) and generalized `fetch_observed_app_domains()` (retaining YouTube wrapper compatibility).
+     - Implemented least-privilege OPNsense per-app alias helpers (`ensure_app_block_aliases_exist`, `sync_app_domains_alias`, `sync_app_asns_alias`, `list_app_blocked_ips`, `add_ip_to_app_block_alias` with `kill_states_for_ip`, `remove_ip_from_app_block_alias`) for `gateway_roblox_blocked_devices`, `gateway_roblox_domains`, and `gateway_roblox_asns` (`22697`), documented in `docs/API_KEYS_SETUP.md` (Step 1G) with zero new OPNsense privileges.
+     - Extended group policy APIs (`POST /api/v1/groups/{group_id}/apps/{app_key}/{block,unblock}`, `GET /api/v1/system/controllable-apps`), dynamic schedule `block_mode` scopes (`Full Internet`, `YouTube Only`, `Roblox Only`), backup/restore serialization for `GroupAppPolicy`, opt-in Group card inline Enable/Disable pills (zero global Roblox buttons), opt-in Roblox Analytics card, and unchanged YouTube quick-toggle behavior.
+  2. **`FB-P20-002` — Centered Timer Processing Modal (`TimerPopoverMenu.tsx`, `DevicesPage.tsx`, `DeviceAnalyticsDrawer.tsx`, `GroupAnalyticsDrawer.tsx`):**
+     - Added a centered `timer-processing-modal` overlay with spinner during timer start/cancel mutations and awaited TanStack Query invalidation so policy/alias transitions stay visibly synchronized across devices and analytics drawers.
+- **Final Automated & Live Validation Metrics (`v1.3.3`):**
+  - **Backend (`pytest`, `ruff`, `mypy`):** `164 / 164` passed (`1` warning in discovery test) in `60.84s` (`86%` coverage across `8,442` statements / `35` source files), `0` ruff errors, `0` mypy issues.
+  - **Frontend (`vitest`, `tsc -b && vite build`):** `55 / 55` passed across `12` test files in `12.94s` (`87.08%` Stmts / `87.88%` Lines), `0` TypeScript/bundle errors (`250ms` Vite build).
+  - **Live Container Validation:** `gateway-front-end:latest` (`v1.3.3`, container `42b2fe95114e`) verified `Up ... (healthy)` on `0.0.0.0:8080->8000/tcp`, `/api/v1/system/ping` returning `version == "1.3.3"`, OPNsense `healthy` (`379.6 ms`), Elasticsearch `healthy` (`84.48 ms`), and `group_app_policies.quota_bypassed_date` present.
+
+### 2. Unplanned Information Audit, Bug Retrospective & Feed-Forward (`v1.3.3`)
+- **Finding 1 — Roblox Direct-IP `AS22697` UDP Gameplay vs. Idle Launcher DNS Noise:**
+  - Live 24h and 30d Elasticsearch audits revealed that idle Roblox browser/launcher tabs emit heavy DNS noise with zero gameplay traffic, while active gameplay relies heavily on direct-IP `AS22697` UDP (`3478` & `49152–65535`) alongside TCP `443`. Calibrating the telemetry filter with an explicit noise-exclusion list and pairing **both** `gateway_roblox_asns` (`22697`) and `gateway_roblox_domains` aliases eliminated false active-time inflation and incomplete blocking.
+- **Finding 2 — SQLAlchemy Async Session Expiry After Rollback (`BUG-P20-001`):**
+  - An OPNsense `500` rollback in Step 2 of `reconcile_schedules_and_policies()` expired ORM objects (`schedules`, `all_groups`, `devices`), triggering `MissingGreenlet` in Step 2b. Re-querying fresh ORM rows asynchronously at Step 2b entry and refreshing `sched` in `update_schedule()` eliminated the failure.
+- **Finding 3 — Inline Group App Pill State Machine & Same-Day Quota Override (`BUG-P20-002`):**
+  - `DevicesPage.tsx` OR'd `is_quota_reached` ahead of `effective_status`, leaving the pill stuck showing `Enable`, and `unblock_group_app()` lacked same-day quota bypass. Introducing `GroupAppPolicy.quota_bypassed_date`, `is_quota_bypassed` / `is_bonus_active`, selective manual disable during Bonus Time, and driving the pill strictly from `effective_status` kept the button accurately representing the opposite action.
+- **Finding 4 — 60s Reconciler Concurrency Race & Bonus Timer Lifecycle (`BUG-P20-003`):**
+  - Live audit logs surfaced four interacting edge cases: a 60s reconciler race re-blocking YouTube right after Bonus start, Bonus start skipping Roblox when `is_manually_blocked=True` or when `DeviceAppState` diverged from OPNsense, `unblock_group_app()` mutating `quota_bypassed_date` during Bonus Time, and Bonus cancel blindly calling `block_group_internet()`. Serializing mutations with per-event-loop `get_policy_reconcile_lock()`, inspecting live OPNsense aliases on Bonus start (unblocking before committing the new `TemporaryOverride`), restricting `quota_bypassed_date` to non-bonus manual overrides, and delegating Bonus cancel directly to `reconcile_schedules_and_policies()` resolved all four cleanly.
+- **Release Sign-Off (`v1.3.3`):**
+  - All **5 verification sections (`Section A` through `Section E`)** in `docs/development/Validation/PHASE20-Verify.md` passed user live validation (`[PASS]`) with final sign-off prior to merging `v1.3.3` into `main` and tagging release **`v1.3.3`**.
+
 
 
 

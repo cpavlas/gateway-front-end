@@ -179,6 +179,18 @@ async def init_db(settings: Settings | None = None) -> None:
                 )
             )
 
+        res_group_app_policies = await conn.execute(
+            text("PRAGMA table_info(group_app_policies)")
+        )
+        existing_gap_cols = {str(row[1]) for row in res_group_app_policies.fetchall()}
+        if existing_gap_cols and "quota_bypassed_date" not in existing_gap_cols:
+            await conn.execute(
+                text(
+                    "ALTER TABLE group_app_policies "
+                    "ADD COLUMN quota_bypassed_date VARCHAR(16) NULL"
+                )
+            )
+
         res_audit = await conn.execute(text("PRAGMA table_info(audit_logs)"))
         existing_audit_cols = {str(row[1]) for row in res_audit.fetchall()}
         if existing_audit_cols and "audit_label" not in existing_audit_cols:

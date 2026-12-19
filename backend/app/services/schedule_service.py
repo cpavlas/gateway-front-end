@@ -16,18 +16,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.opnsense import OPNsenseClient, OPNsenseClientError
 from app.config import Settings
+from app.core.app_registry import (
+    get_controllable_app,
+    is_controllable_app_key,
+    list_non_global_controllable_apps,
+)
 
 if TYPE_CHECKING:
     from app.clients.elasticsearch import ElasticsearchServiceClient
 from app.models import (
     AuditLog,
     Device,
+    DeviceAppState,
     DeviceGroup,
     DeviceGroupMembership,
+    GroupAppPolicy,
     RecurringSchedule,
     format_days_of_week,
     normalize_override_target_type,
     parse_days_of_week,
+    resolve_local_date_iso,
     utc_now,
     validate_time_hhmm,
 )
@@ -35,7 +43,7 @@ from app.services.timer_service import ActiveOverrideInfo, load_active_override_
 
 logger = logging.getLogger(__name__)
 
-ScheduleBlockMode = Literal["internet", "youtube"]
+ScheduleBlockMode = str
 
 PolicyReason = Literal[
     "protected",
@@ -160,9 +168,14 @@ class ScheduleReconciliationSummary(BaseModel):
 
 
 def normalize_schedule_block_mode(raw_mode: str | None) -> ScheduleBlockMode:
-    """Normalize recurring schedule enforcement mode ('internet' vs 'youtube')."""
-    if isinstance(raw_mode, str) and raw_mode.strip().lower() == "youtube":
-        return "youtube"
+    """Normalize recurring schedule enforcement mode ('internet' or any registered app_key)."""
+    if raw_mode is None or not str(raw_mode).strip():
+        return "internet"
+    cleaned = str(raw_mode).strip().lower()
+    if cleaned == "internet":
+        return "internet"
+    if is_controllable_app_key(cleaned):
+        return cleaned
     return "internet"
 
 
@@ -631,6 +644,25 @@ async def get_active_schedule_maps(
     )
 
 
+async def get_active_app_schedule_maps(
+    db: AsyncSession,
+    app_key: str,
+    now_utc: datetime | None = None,
+) -> tuple[dict[int, ActiveScheduleInfo], dict[int, ActiveScheduleInfo]]:
+    """Return active schedule maps filtered to a specific controllable `app_key`."""
+    schedules, device_names, group_names, group_member_ids = await _load_schedule_context(
+        db
+    )
+    return build_active_schedule_maps(
+        schedules,
+        device_names,
+        group_names,
+        group_member_ids,
+        now_utc=now_utc,
+        mode_filter=app_key,
+    )
+
+
 async def list_schedules(
     db: AsyncSession,
     now_utc: datetime | None = None,
@@ -855,6 +887,11 @@ async def update_schedule(
         if prev_mode == "youtube"
         else set()
     )
+    prev_app_unblock_map: dict[str, set[int]] = {}
+    if prev_mode not in ("internet", "youtube") and is_controllable_app_key(prev_mode):
+        prev_app_unblock_map[prev_mode] = await _collect_schedule_target_device_ids(
+            db, sched
+        )
 
     params = prepare_schedule_update_params(sched, payload, settings.tz)
     _, target_type, eff_device_id, eff_group_id, *_ = params
@@ -883,10 +920,12 @@ async def update_schedule(
         opnsense,
         settings,
         extra_youtube_unblock_device_ids=prev_target_device_ids,
+        extra_app_unblock_device_ids=prev_app_unblock_map,
     )
 
     _, device_names, group_names, _ = await _load_schedule_context(db)
-    return build_schedule_response(sched, device_names, group_names)
+    refreshed = await db.get(RecurringSchedule, schedule_id)
+    return build_schedule_response(refreshed or sched, device_names, group_names)
 
 
 async def toggle_schedule(
@@ -945,6 +984,11 @@ async def delete_schedule(
         if sched_mode == "youtube"
         else set()
     )
+    app_unblock_map: dict[str, set[int]] = {}
+    if sched_mode not in ("internet", "youtube") and is_controllable_app_key(sched_mode):
+        app_unblock_map[sched_mode] = await _collect_schedule_target_device_ids(
+            db, sched
+        )
     sched_name = sched.name
     await db.delete(sched)
     db.add(
@@ -963,6 +1007,7 @@ async def delete_schedule(
         opnsense,
         settings,
         extra_youtube_unblock_device_ids=yt_device_ids,
+        extra_app_unblock_device_ids=app_unblock_map,
     )
 
 
@@ -1175,6 +1220,148 @@ async def snooze_schedule(
     return build_schedule_response(sched, device_names, group_names)
 
 
+def collect_group_app_policy_targets(
+    app_key: str,
+    groups: list[DeviceGroup],
+    app_policies: list[GroupAppPolicy],
+    group_member_ids: dict[int, list[int]],
+    group_today_app_minutes: dict[tuple[int, str], int],
+    tz_name: str = "America/Los_Angeles",
+    now_utc: datetime | None = None,
+) -> tuple[dict[int, tuple[ActiveScheduleInfo, str]], set[int]]:
+    """Compute per-device blocks triggered by group manual disables or daily app quotas."""
+    spec = get_controllable_app(app_key)
+    group_by_id = {g.id: g for g in groups}
+    today_iso = resolve_local_date_iso(tz_name, now_utc)
+    policy_map: dict[int, tuple[ActiveScheduleInfo, str]] = {}
+    managed_device_ids: set[int] = set()
+
+    for pol in app_policies:
+        if pol.app_key != spec.app_key or not pol.is_enabled:
+            continue
+        grp = group_by_id.get(pol.group_id)
+        if grp is None:
+            continue
+        member_ids = group_member_ids.get(grp.id, [])
+        managed_device_ids.update(member_ids)
+        if pol.is_manually_blocked:
+            info = ActiveScheduleInfo(
+                schedule_id=-grp.id,
+                name=f"{spec.display_name} Disabled ({grp.name})",
+                target_type="group",
+                target_id=grp.id,
+                target_name=grp.name,
+                block_mode=spec.app_key,
+                start_time="00:00",
+                end_time="23:59",
+                timezone=tz_name,
+            )
+            for dev_id in member_ids:
+                policy_map[dev_id] = (info, "manual")
+            continue
+        limit_mins = pol.daily_limit_minutes
+        if limit_mins is None or limit_mins <= 0:
+            continue
+        bypassed_date = getattr(pol, "quota_bypassed_date", None)
+        if bypassed_date and bypassed_date == today_iso:
+            continue
+        used_mins = max(
+            0, int(group_today_app_minutes.get((grp.id, spec.app_key), 0) or 0)
+        )
+        if used_mins >= limit_mins:
+            info = ActiveScheduleInfo(
+                schedule_id=-grp.id,
+                name=(
+                    f"Daily {spec.display_name} Quota "
+                    f"({grp.name}: {used_mins}m/{limit_mins}m)"
+                ),
+                target_type="group",
+                target_id=grp.id,
+                target_name=grp.name,
+                block_mode=spec.app_key,
+                start_time="00:00",
+                end_time="23:59",
+                timezone=tz_name,
+            )
+            for dev_id in member_ids:
+                if dev_id not in policy_map:
+                    policy_map[dev_id] = (info, "quota")
+
+    return policy_map, managed_device_ids
+
+
+def plan_app_policy_actions(
+    app_key: str,
+    devices: list[Device],
+    schedules: list[RecurringSchedule],
+    app_schedule_map: dict[int, ActiveScheduleInfo],
+    app_policy_map: dict[int, tuple[ActiveScheduleInfo, str]],
+    effective_override_map: dict[int, ActiveOverrideInfo],
+    group_member_ids: dict[int, list[int]],
+    current_app_alias_ips: set[str],
+    device_app_blocked_ids: set[int],
+    protected_ips: frozenset[str],
+    *,
+    managed_device_ids: set[int] | None = None,
+    extra_unblock_device_ids: set[int] | None = None,
+) -> tuple[list[tuple[Device, ActiveScheduleInfo, str]], list[Device]]:
+    """Compute `(to_block, to_unblock)` for a non-global controllable app policy.
+
+    Precedence:
+    1. Protected device/IP -> never blocked
+    2. Active Bonus Timer -> temporarily lifts manual, quota, and schedule blocks (Option 4a)
+    3. Active App Schedule OR Group Manual Disable OR Group Daily Quota -> blocked
+    4. Otherwise -> restore if device belongs to a managed schedule/policy/unblock set
+    """
+    all_target_ids: set[int] = set(extra_unblock_device_ids or set())
+    if managed_device_ids:
+        all_target_ids.update(managed_device_ids)
+    for sched in schedules:
+        if normalize_schedule_block_mode(getattr(sched, "block_mode", "internet")) != app_key:
+            continue
+        if sched.target_type == "device" and sched.device_id is not None:
+            all_target_ids.add(sched.device_id)
+        elif sched.target_type == "group" and sched.group_id is not None:
+            all_target_ids.update(group_member_ids.get(sched.group_id, []))
+
+    to_block: list[tuple[Device, ActiveScheduleInfo, str]] = []
+    to_unblock: list[Device] = []
+    for dev in devices:
+        dev_ip = dev.ipv4_address
+        if dev.is_protected or (dev_ip and dev_ip in protected_ips):
+            continue
+        if dev.id not in all_target_ids and dev.id not in device_app_blocked_ids:
+            continue
+        active_ov = effective_override_map.get(dev.id)
+        is_bonus = active_ov is not None and active_ov.mode == "bonus"
+        sched_policy = app_schedule_map.get(dev.id)
+        grp_policy = app_policy_map.get(dev.id)
+        is_manual_block = grp_policy is not None and grp_policy[1] == "manual"
+        if is_manual_block and grp_policy is not None:
+            info, reason = grp_policy
+            if dev_ip and (
+                dev.id not in device_app_blocked_ids or dev_ip not in current_app_alias_ips
+            ):
+                to_block.append((dev, info, reason))
+        elif not is_bonus and (sched_policy is not None or grp_policy is not None):
+            if sched_policy is not None:
+                info, reason = sched_policy, "schedule"
+            elif grp_policy is not None:
+                info, reason = grp_policy
+            else:
+                continue
+            if dev_ip and (
+                dev.id not in device_app_blocked_ids or dev_ip not in current_app_alias_ips
+            ):
+                to_block.append((dev, info, reason))
+        else:
+            if (dev_ip and dev_ip in current_app_alias_ips) or (
+                dev.id in device_app_blocked_ids
+            ):
+                to_unblock.append(dev)
+    return to_block, to_unblock
+
+
 async def reconcile_schedules_and_policies(
     db: AsyncSession,
     opnsense: OPNsenseClient,
@@ -1182,8 +1369,10 @@ async def reconcile_schedules_and_policies(
     now_utc: datetime | None = None,
     *,
     extra_youtube_unblock_device_ids: set[int] | None = None,
+    extra_app_unblock_device_ids: dict[str, set[int]] | None = None,
     es_client: ElasticsearchServiceClient | None = None,
     group_today_youtube_minutes: dict[int, int] | None = None,
+    group_today_app_minutes: dict[tuple[int, str], int] | None = None,
 ) -> ScheduleReconciliationSummary:
     """Evaluate all devices against the 5-Tier Policy Precedence Engine & sync OPNsense."""
     summary = ScheduleReconciliationSummary()
@@ -1434,6 +1623,221 @@ async def reconcile_schedules_and_policies(
                     err = f"Failed to unblock YouTube for device #{dev_id} ({dev_ip}): {exc}"
                     logger.warning(err)
                     summary.errors.append(err)
+
+    # 2b. Enforce non-global controllable app policies (e.g., Roblox) BEFORE general unblocks.
+    # Re-query ORM collections so any prior commit/rollback in Steps 1-2 never triggers
+    # SQLAlchemy MissingGreenlet on expired attributes (`BUG-P20-001`).
+    schedules = list((await db.execute(select(RecurringSchedule))).scalars().all())
+    all_groups = list((await db.execute(select(DeviceGroup))).scalars().all())
+    all_memberships = list(
+        (await db.execute(select(DeviceGroupMembership))).scalars().all()
+    )
+    step2b_devices = list(
+        (await db.execute(select(Device).order_by(Device.id.asc()))).scalars().all()
+    )
+    all_app_policies = list((await db.execute(select(GroupAppPolicy))).scalars().all())
+    all_app_states = list((await db.execute(select(DeviceAppState))).scalars().all())
+    extra_app_map = extra_app_unblock_device_ids or {}
+    needs_app_minutes = any(p.is_enabled for p in all_app_policies)
+    resolved_app_minutes: dict[tuple[int, str], int] = dict(
+        group_today_app_minutes or {}
+    )
+    if needs_app_minutes and group_today_app_minutes is None:
+        from app.services.group_service import resolve_group_today_app_minutes
+
+        fetched_app_mins = await resolve_group_today_app_minutes(
+            settings,
+            all_groups,
+            all_app_policies,
+            all_memberships,
+            step2b_devices,
+            es_client=es_client,
+        )
+        for k, v in fetched_app_mins.items():
+            resolved_app_minutes.setdefault(k, v)
+
+    for app_spec in list_non_global_controllable_apps():
+        app_key = app_spec.app_key
+        app_sched_map, _ = build_active_schedule_maps(
+            schedules,
+            device_names,
+            group_names,
+            group_member_ids,
+            now_utc=ref_utc,
+            mode_filter=app_key,
+        )
+        app_pol_map, app_managed_ids = collect_group_app_policy_targets(
+            app_key,
+            all_groups,
+            all_app_policies,
+            group_member_ids,
+            resolved_app_minutes,
+            tz_name=settings.tz,
+            now_utc=ref_utc,
+        )
+        app_state_by_dev = {
+            st.device_id: st for st in all_app_states if st.app_key == app_key
+        }
+        blocked_dev_ids = {
+            dev_id for dev_id, st in app_state_by_dev.items() if st.is_blocked
+        }
+        has_app_rules = bool(
+            app_sched_map
+            or app_pol_map
+            or app_managed_ids
+            or blocked_dev_ids
+            or extra_app_map.get(app_key)
+            or any(
+                normalize_schedule_block_mode(getattr(s, "block_mode", "internet"))
+                == app_key
+                for s in schedules
+            )
+        )
+        if not has_app_rules:
+            continue
+
+        domains_expanded = False
+        es_key = settings.elasticsearch_api_key.get_secret_value().strip()
+        active_es = es_client
+        if (
+            active_es is None
+            and settings.app_env != "testing"
+            and es_key not in ("", "changeme")
+        ):
+            from app.clients.elasticsearch import ElasticsearchServiceClient
+
+            active_es = ElasticsearchServiceClient(settings)
+
+        if app_spec.harvest_observed_domains and active_es is not None and hasattr(
+            active_es, "fetch_observed_app_domains"
+        ):
+            observed_app_domains: list[str] = []
+            with suppress(Exception):
+                observed_app_domains = await active_es.fetch_observed_app_domains(
+                    app_key, window="30d"
+                )
+            with suppress(Exception):
+                sync_res = await opnsense.sync_app_domains_alias(
+                    app_spec, observed_app_domains
+                )
+                if sync_res.get("added_domains") or sync_res.get("added_ips"):
+                    domains_expanded = True
+        if app_spec.asns_alias:
+            with suppress(Exception):
+                await opnsense.sync_app_asns_alias(app_spec)
+
+        try:
+            current_app_alias_ips = set(await opnsense.list_app_blocked_ips(app_spec))
+        except (OPNsenseClientError, httpx.HTTPError) as exc:
+            err_msg = (
+                f"Failed to list OPNsense {app_spec.display_name} blocked alias IPs "
+                f"during policy reconcile: {exc}"
+            )
+            logger.warning(err_msg)
+            summary.errors.append(err_msg)
+            continue
+
+        to_app_block, to_app_unblock = plan_app_policy_actions(
+            app_key,
+            step2b_devices,
+            schedules,
+            app_sched_map,
+            app_pol_map,
+            effective_override_map,
+            group_member_ids,
+            current_app_alias_ips,
+            blocked_dev_ids,
+            protected_ips,
+            managed_device_ids=app_managed_ids,
+            extra_unblock_device_ids=extra_app_map.get(app_key),
+        )
+        killed_app_ips: set[str] = set()
+        unblock_app_ips = {
+            dev.ipv4_address for dev in to_app_unblock if dev.ipv4_address
+        }
+        for dev, policy_info, block_reason in to_app_block:
+            dev_ip = dev.ipv4_address
+            if not dev_ip:
+                continue
+            try:
+                await opnsense.add_ip_to_app_block_alias(app_spec, dev_ip)
+                killed_app_ips.add(dev_ip)
+                st_row = app_state_by_dev.get(dev.id)
+                if st_row is None:
+                    st_row = DeviceAppState(
+                        device_id=dev.id,
+                        app_key=app_key,
+                        is_blocked=True,
+                        block_reason=block_reason,
+                        updated_at=ref_utc,
+                    )
+                    db.add(st_row)
+                    app_state_by_dev[dev.id] = st_row
+                else:
+                    st_row.is_blocked = True
+                    st_row.block_reason = block_reason
+                    st_row.updated_at = ref_utc
+                db.add(
+                    AuditLog(
+                        actor="schedule",
+                        action=f"policy_enforce_app_{app_key}",
+                        target=f"device:{dev.id} ({dev_ip})",
+                        status="success",
+                        details=(
+                            f"Blocked {app_spec.display_name} on {dev_ip} "
+                            f"via {block_reason} ('{policy_info.name}')."
+                        ),
+                    )
+                )
+                await db.commit()
+            except Exception as exc:
+                await db.rollback()
+                err = (
+                    f"Failed to block {app_spec.display_name} for "
+                    f"device #{dev.id} ({dev_ip}): {exc}"
+                )
+                logger.warning(err)
+                summary.errors.append(err)
+
+        if domains_expanded:
+            for blocked_ip in sorted(current_app_alias_ips):
+                if blocked_ip in killed_app_ips or blocked_ip in unblock_app_ips:
+                    continue
+                with suppress(Exception):
+                    await opnsense.kill_states_for_ip(blocked_ip)
+                    killed_app_ips.add(blocked_ip)
+
+        for dev in to_app_unblock:
+            dev_ip = dev.ipv4_address
+            try:
+                if dev_ip and dev_ip in current_app_alias_ips:
+                    await opnsense.remove_ip_from_app_block_alias(app_spec, dev_ip)
+                st_row = app_state_by_dev.get(dev.id)
+                if st_row is not None:
+                    st_row.is_blocked = False
+                    st_row.block_reason = ""
+                    st_row.updated_at = ref_utc
+                db.add(
+                    AuditLog(
+                        actor="schedule",
+                        action=f"policy_unblock_app_{app_key}",
+                        target=f"device:{dev.id} ({dev_ip or 'no-ip'})",
+                        status="success",
+                        details=(
+                            f"Restored {app_spec.display_name} access "
+                            f"after policy/schedule/quota/bonus change."
+                        ),
+                    )
+                )
+                await db.commit()
+            except Exception as exc:
+                await db.rollback()
+                err = (
+                    f"Failed to unblock {app_spec.display_name} for "
+                    f"device #{dev.id} ({dev_ip}): {exc}"
+                )
+                logger.warning(err)
+                summary.errors.append(err)
 
     # 3. Enforce general internet unblocks required by policy (schedule end or bonus timer)
     for dev, decision in to_unblock:

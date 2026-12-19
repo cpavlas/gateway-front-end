@@ -74,6 +74,8 @@
 | **`FB-P19-001`** | Firewall Tab (Noisy LAN & Open WAN Ports) | Convert `Noisy LAN Devices` Block/Unblock to compact icon buttons + add `Inspect` (`DeviceAnalyticsDrawer`) button, and show friendly NAT service descriptions (`Plex Media Server`, `WireGuard VPN`) + `Last Seen` in `Open WAN Ports` | Security UX & Polish | `2 / 5` | **Phase 19 (`v1.3.0`)** | `COMPLETED (Phase 19 — v1.3.0)` |
 | **`FB-P19-002`** | Firewall Tab (External Scanners & WAN IP Blocklist) | Display GeoIP Country/City badges on `Top Blocked External WAN Scanners` (clickable to filter logs), and add Country summary bar + `Block External IP at WAN` (`gateway_wan_blocked_ips`) in `FirewallOpenPortSessionsDrawer` | Security & WAN Enforcement | `3 / 5` | **Phase 19 (`v1.3.0`)** | `COMPLETED (Phase 19 — v1.3.0)` |
 | **`FB-P19-003`** | Firewall Tab (Packet Log Explorer) | Make `Source IP`, `Destination IP`, `Port`, `Protocol`, and `Interface` cells clickable to filter with active filter chips, and add row limit selector (`50`/`100`/`250`) + CSV/JSON export | Log Explorer UX | `2 / 5` | **Phase 19 (`v1.3.0`)** | `COMPLETED (Phase 19 — v1.3.0)` |
+| **`FB-P20-001`** | Devices / Groups, Schedules & Policy Engine | Extensible Group Application Controls & Roblox Tracker (A1 Registry + B1 OPNsense Aliases + Group/Schedule Time Limits) | New Control Feature (App Policy Engine) | `4 / 5` | **Phase 20 (`v1.3.3`)** | `COMPLETED (Phase 20 — v1.3.3)` |
+| **`FB-P20-002`** | Timer Controls (`TimerPopoverMenu`) | Display a centered screen processing modal overlay (`Updating Timer & Firewall Policies`) while starting or canceling a timer until OPNsense sync and query refresh finish | UX / Modal Feedback | `1.5 / 5` | **Phase 20 (`v1.3.3`)** | `COMPLETED (Phase 20 — v1.3.3 Gate 2 Fix Pass)` |
 
 ---
 
@@ -821,4 +823,24 @@
 - **User Feedback (`PHASE19-Verify.md` Gate 2):** Display a compact **Current Group Members** card when editing a Device Profile / Group so administrators can see assigned devices at a glance and remove any member in one click without scrolling through the full assignment list.
 - **Complexity:** `1 / 5`
 - **Status:** `COMPLETED (Phase 19 — v1.3.0)`
+
+#### `FB-P20-001` — Extensible Group Application Controls & Roblox Tracker
+- **User Feedback (`v1.3.3` Planning):** Add Roblox time tracking, daily time limits, and recurring schedule enforcement on Device Groups & Profiles without adding a global Roblox button to device rows or every group card. Design must be extensible so future applications can be added without major refactoring.
+- **Locked Architecture Decisions:**
+  - **A1 (Registry + Normalized Tables):** Central declarative app control registry (`backend/app/core/app_registry.py`) paired with normalized SQLite tables (`group_app_policies`, `device_app_states`) so future controllable apps require adding one registry entry (+ static OPNsense rule if blocking).
+  - **B1 (Least-Privilege OPNsense Aliases):** Preserve `svc_gateway_ui`'s existing 7 least-privilege permissions. Backend auto-creates and manages `gateway_roblox_blocked_devices` (`Host(s)`), `gateway_roblox_domains` (`Host(s)` with ES subdomain harvesting), and `gateway_roblox_asns` (`BGP ASN` containing `22697`), calling `kill_states_for_ip` on block transitions. Admin adds static LAN `Reject` rule(s) documented in `docs/API_KEYS_SETUP.md`.
+  - **3a (Group-Scoped UI):** Keep YouTube's global quick-toggle buttons unchanged; add zero global Roblox buttons. Groups opting into Roblox (or future apps) display a compact **App Policy Pill** on the Group card (`Roblox: 35m / 60m`, `Blocked (Quota)`, `Blocked (Schedule)`, `Disabled`) with an inline clickable **Enable / Disable** toggle, alongside full configuration inside `GroupFormModal.tsx`.
+  - **4a (Uniform Bonus Timers):** Active Bonus Timers continue lifting all active app quotas and schedules (YouTube + Roblox + Internet) uniformly.
+  - **5 (YouTube Backward Compatibility):** Preserve existing YouTube quick-toggle buttons, API routes, and SQLite columns (`is_youtube_blocked`, `daily_youtube_limit_minutes`) intact while extending the policy and schedule engine cleanly.
+- **Calibrated Live Roblox Telemetry Rule (ES 24h Audit):**
+  - Idle browser/launcher sessions generate high volumes of background DNS noise (`clientsettingscdn.roblox.com`, `clientsettings.roblox.com`, `ecsv2.roblox.com`, `tracing.roblox.com`, `ephemeralcounters.api.roblox.com`, `notifications.roblox.com`, `lms.roblox.com`, `realtime-signalr.roblox.com`, `apis.roblox.com`) with `0` `AS22697` or asset/gamejoin traffic.
+  - Active gameplay reliably correlates with `destination.as.number == 22697` (`event.action == pass`, TCP `443`, UDP `3478`, UDP `49152–65535`), `rbxcdn.com`, and active gameplay/asset domains (`gamejoin.roblox.com`, `assetdelivery.roblox.com`, `contentdelivery.roblox.com`, `voice.roblox.com`, `thumbnails.roblox.com`, `games.roblox.com`). Filtering out background noise over 5m slots (`min_doc_count >= 5`) eliminates idle-tab inflation.
+- **Complexity:** `4 / 5`
+- **Status:** `COMPLETED (Phase 20 — v1.3.3)`
+
+#### `FB-P20-002` — Centered Processing Modal When Applying or Canceling Timers
+- **User Feedback (`PHASE20-Verify.md` Gate 2):** When clicking the `x` on an active Bonus/Pause timer button, the button simply greys out during the OPNsense sync latency, leaving no clear visual indication that the cancellation is processing.
+- **Resolution:** Added a centered `timer-processing-modal` overlay (`role="status"`) inside `TimerPopoverMenu.tsx` with a spinner and status copy while `isPending` is true, and updated timer mutations in `DevicesPage.tsx`, `DeviceAnalyticsDrawer.tsx`, and `GroupAnalyticsDrawer.tsx` to `await` React Query invalidation so the modal closes only after refreshed state loads.
+- **Complexity:** `1.5 / 5`
+- **Status:** `COMPLETED (Phase 20 — v1.3.3 Gate 2 Fix Pass)`
 

@@ -17,6 +17,11 @@ from app.clients.opnsense import (
     validate_youtube_alias_domain,
 )
 from app.config import Settings
+from app.core.app_registry import (
+    ROBLOX_APP_SPEC,
+    get_controllable_app,
+    validate_app_alias_domain,
+)
 
 RFC1918_CIDRS: list[str] = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
 
@@ -179,6 +184,7 @@ _YOUTUBE_BACKGROUND_NOISE_DOMAINS: list[str] = [
 _APP_USAGE_CATALOG: tuple[tuple[str, str], ...] = (
     ("youtube", "YouTube"),
     ("plex", "Plex"),
+    ("roblox", "Roblox"),
     ("netflix", "Netflix"),
     ("disney_plus", "Disney+"),
     ("twitch", "Twitch"),
@@ -350,6 +356,40 @@ def _build_app_usage_agg(
                 "minimum_should_match": 1,
             }
         },
+        "roblox": {
+            "bool": {
+                "must_not": [
+                    *common_must_not,
+                    {
+                        "terms": {
+                            "dns.question.name": list(ROBLOX_APP_SPEC.es_noise_domains)
+                        }
+                    },
+                ],
+                "should": [
+                    *[
+                        {"term": {"destination.as.number": asn}}
+                        for asn in ROBLOX_APP_SPEC.es_asns
+                    ],
+                    {
+                        "terms": {
+                            "dns.question.registered_domain": [
+                                "rbxcdn.com",
+                                "rbxinfra.com",
+                                "rbxinfra.net",
+                                "robloxlabs.com",
+                            ]
+                        }
+                    },
+                    {
+                        "terms": {
+                            "dns.question.name": list(ROBLOX_APP_SPEC.es_active_domains)
+                        }
+                    },
+                ],
+                "minimum_should_match": 1,
+            }
+        },
     }
     for app_key, reg_domains in _EXTENDED_APP_DOMAINS.items():
         if app_key == "facebook_threads":
@@ -456,7 +496,7 @@ def _extract_app_usage(
         bytes_val = int(float((b.get("bytes") or {}).get("value") or 0))
         last_active_at = (b.get("last_active") or {}).get("value_as_string")
 
-        min_slot_docs = 5 if app_key == "youtube" else 1
+        min_slot_docs = 5 if app_key in ("youtube", "roblox") else 1
 
         device_buckets = (
             ((b.get("by_device") or {}).get("devices") or {}).get("buckets")
@@ -2423,6 +2463,81 @@ def build_observed_youtube_domains_query(
     }
 
 
+def build_observed_app_domains_query(
+    app_key: str,
+    *,
+    window: str = "30d",
+    size: int = 1000,
+    tz_name: str = "UTC",
+) -> dict[str, Any]:
+    """Build ES query discovering observed FQDNs for any registered controllable app."""
+    spec = get_controllable_app(app_key)
+    if spec.app_key == "youtube":
+        return build_observed_youtube_domains_query(
+            window=window,
+            size=size,
+            tz_name=tz_name,
+        )
+    _, es_gte, _ = resolve_time_window(window)
+    safe_size = max(1, min(int(size), 1500))
+    should_clauses: list[dict[str, Any]] = []
+    if spec.es_registered_domains:
+        should_clauses.append(
+            {
+                "terms": {
+                    "dns.question.registered_domain": list(spec.es_registered_domains)
+                }
+            }
+        )
+    for suffix in spec.allowed_domain_suffixes:
+        should_clauses.append({"wildcard": {"dns.question.name": f"*.{suffix}"}})
+    return {
+        "size": 0,
+        "query": {
+            "bool": {
+                "filter": [
+                    _build_timestamp_range_filter(
+                        es_gte, tz_name, round_to_minute=True
+                    ),
+                    {
+                        "bool": {
+                            "should": should_clauses,
+                            "minimum_should_match": 1,
+                        }
+                    },
+                ]
+            }
+        },
+        "aggs": {
+            "observed_domains": {
+                "terms": {
+                    "field": "dns.question.name",
+                    "size": safe_size,
+                }
+            }
+        },
+    }
+
+
+def extract_observed_app_domains(
+    app_key: str, raw_es_response: dict[str, Any]
+) -> list[str]:
+    """Extract and validate unique hostnames for `app_key` from ES agg buckets."""
+    spec = get_controllable_app(app_key)
+    aggs = raw_es_response.get("aggregations") or {}
+    buckets = (aggs.get("observed_domains") or {}).get("buckets") or []
+    domains: list[str] = []
+    seen: set[str] = set()
+    for bucket in buckets:
+        if not isinstance(bucket, dict):
+            continue
+        validated = validate_app_alias_domain(spec, str(bucket.get("key") or ""))
+        if validated and validated not in seen:
+            seen.add(validated)
+            domains.append(validated)
+    return domains
+
+
 def extract_observed_youtube_domains(raw_es_response: dict[str, Any]) -> list[str]:
     """Extract and validate unique YouTube/GoogleVideo hostnames from ES agg buckets."""
     aggs = raw_es_response.get("aggregations") or {}
@@ -3175,6 +3290,45 @@ class ElasticsearchServiceClient:
                 target_value=target_value,
                 window=win_key,
             )
+        except (AuthenticationException, AuthorizationException) as exc:
+            raise ElasticsearchQueryError(
+                f"Elasticsearch authentication/authorization failed: {exc.message}",
+                status_code=403,
+            ) from exc
+        except (TransportError, Exception) as exc:
+            raise ElasticsearchQueryError(
+                f"Elasticsearch query failed: {exc.__class__.__name__}: {exc}",
+                status_code=503,
+            ) from exc
+        finally:
+            await client.close()
+
+    async def fetch_observed_app_domains(
+        self,
+        app_key: str,
+        *,
+        window: str = "30d",
+        size: int = 1000,
+    ) -> list[str]:
+        """Query Unbound DNS logs in ES for active hostnames of any controllable app."""
+        win_key, _, _ = resolve_time_window(window)
+        body = build_observed_app_domains_query(
+            app_key,
+            window=win_key,
+            size=size,
+            tz_name=self._tz,
+        )
+        target_pattern = ",".join(self._index_patterns)
+        client = self.create_es_client()
+        try:
+            resp = await client.search(
+                index=target_pattern,
+                body=body,
+                ignore_unavailable=True,
+                allow_no_indices=True,
+                request_cache=True,
+            )
+            return extract_observed_app_domains(app_key, dict(resp))
         except (AuthenticationException, AuthorizationException) as exc:
             raise ElasticsearchQueryError(
                 f"Elasticsearch authentication/authorization failed: {exc.message}",

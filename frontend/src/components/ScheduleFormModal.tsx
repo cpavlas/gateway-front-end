@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { CalendarClock, Laptop, Moon, Search, ShieldAlert, Trash2, Users, X } from 'lucide-react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { CalendarClock, Gamepad2, Laptop, Moon, Search, ShieldAlert, Trash2, Users, X } from 'lucide-react'
 import {
   apiClient,
+  type ControllableAppMeta,
   type DeviceItem,
   type GroupItem,
   type OverrideTargetType,
@@ -10,6 +11,14 @@ import {
   type ScheduleRule,
 } from '../api/client'
 import { YouTubeLogoIcon } from './YouTubeLogoIcon'
+
+const FALLBACK_APP_SCOPES: ControllableAppMeta[] = [
+  {
+    app_key: 'roblox',
+    display_name: 'Roblox',
+    show_global_quick_toggle: false,
+  },
+]
 
 export const WEEKDAY_LABELS: Array<{ day: number; short: string; full: string }> = [
   { day: 0, short: 'Mon', full: 'Monday' },
@@ -69,6 +78,18 @@ export const ScheduleFormModal: React.FC<ScheduleFormModalProps> = ({
   const [endTime, setEndTime] = useState('07:00')
   const [isEnabled, setIsEnabled] = useState(true)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+
+  const { data: controllableAppsData } = useQuery({
+    queryKey: ['controllableApps'],
+    queryFn: () => apiClient.getControllableApps(),
+    staleTime: 5 * 60_000,
+    retry: false,
+  })
+  const nonGlobalAppScopes = (controllableAppsData?.apps ?? []).filter(
+    (app) => !app.show_global_quick_toggle,
+  )
+  const effectiveAppScopes =
+    nonGlobalAppScopes.length > 0 ? nonGlobalAppScopes : FALLBACK_APP_SCOPES
 
   const blockableDevices = devices.filter((d) => !d.is_protected)
   const normalizedDeviceQuery = deviceSearch.trim().toLowerCase()
@@ -304,12 +325,12 @@ export const ScheduleFormModal: React.FC<ScheduleFormModalProps> = ({
             </div>
           </div>
 
-          {/* Enforcement Block Mode Selector (FB-P17-004) */}
+          {/* Enforcement Block Mode Selector (FB-P17-004, FB-P20-001) */}
           <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
             <span className="block text-xs font-semibold text-slate-300">
               Schedule Enforcement Mode
             </span>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <button
                 type="button"
                 data-testid="schedule-mode-internet"
@@ -336,8 +357,25 @@ export const ScheduleFormModal: React.FC<ScheduleFormModalProps> = ({
                 }`}
               >
                 <YouTubeLogoIcon className="h-3.5 w-3.5" testId="schedule-mode-yt-icon" />
-                <span>YouTube Only (Plex &amp; Web Allowed)</span>
+                <span>YouTube Only</span>
               </button>
+              {effectiveAppScopes.map((app) => (
+                <button
+                  key={app.app_key}
+                  type="button"
+                  data-testid={`schedule-mode-${app.app_key}`}
+                  aria-pressed={blockMode === app.app_key}
+                  onClick={() => setBlockMode(app.app_key)}
+                  className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition cursor-pointer ${
+                    blockMode === app.app_key
+                      ? 'border-sky-500 bg-sky-600/20 text-sky-100'
+                      : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Gamepad2 className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                  <span>{app.display_name} Only</span>
+                </button>
+              ))}
             </div>
           </div>
 

@@ -160,6 +160,35 @@ To drop unsolicited inbound WAN traffic from any IP added to this blocklist:
 
 ---
 
+### Step 1G: Enable Selective Roblox Blocking on OPNsense (`v1.3.3` Extensible App Controls)
+
+Using the existing 7 least-privilege permissions assigned to `svc_gateway_ui` (no `Firewall: Rules: Edit` privilege required), the backend automatically creates and maintains three OPNsense aliases when a Device Group enables Roblox tracking/blocking or a Roblox-only schedule is created:
+
+| Alias Name | Type | Managed Content |
+| :--- | :---: | :--- |
+| **`gateway_roblox_blocked_devices`** | `Host(s)` | LAN IPv4 addresses of devices currently blocked from Roblox (by group quota, manual disable, or Roblox-only schedule). |
+| **`gateway_roblox_domains`** | `Host(s)` | Roblox & CDN hostnames (`roblox.com`, `rbxcdn.com`, `rbxinfra.com`, `rbxinfra.net`, `robloxlabs.com` + ES-harvested subdomains). |
+| **`gateway_roblox_asns`** | `BGP ASN` | Roblox autonomous system number (`22697`) covering direct UDP/TCP game server connections (`3478`, `443`, `49152–65535`). |
+
+To enforce Roblox blocking on OPNsense (**Firewall → Rules → LAN**, placed above your default `LAN net -> any` allow rule and alongside the YouTube rule):
+1. **Rule 1 — Reject Roblox Domains:**
+   - **Action:** `Reject`, **Interface:** `LAN`, **Direction:** `in`, **Protocol:** `any`
+   - **Source:** `gateway_roblox_blocked_devices`
+   - **Destination:** `gateway_roblox_domains` *(Invert unchecked)*
+   - **Log:** Checked
+   - **Description:** `Reject Roblox domain traffic for devices in gateway_roblox_blocked_devices`
+2. **Rule 2 — Reject Roblox Game Servers (ASN `22697`):**
+   - **Action:** `Reject`, **Interface:** `LAN`, **Direction:** `in`, **Protocol:** `any`
+   - **Source:** `gateway_roblox_blocked_devices`
+   - **Destination:** `gateway_roblox_asns` *(Invert unchecked)*
+   - **Log:** Checked
+   - **Description:** `Reject direct Roblox game server traffic (AS22697) for devices in gateway_roblox_blocked_devices`
+3. Click **Save**, then click **Apply Changes**.
+
+> **Immediate State Termination:** When Roblox is disabled for a group (quota hit, manual toggle, or schedule start), the backend adds device IP(s) to `gateway_roblox_blocked_devices` and immediately invokes `/api/diagnostics/firewall/kill_states` so active UDP/TCP game sessions are severed immediately.
+
+---
+
 ## 2. Elasticsearch Setup (`Elasticsearch 9.4.3`)
 
 When OPNsense firewall (`filterlog`) and DNS (`unbound`) logs are ingested via the **Elastic `pfSense` Integration (`v1.25.4`)** into the **`logs-pfsense.log*`** data stream (`logs-pfsense.log-default`), scope your read-only API key directly to `logs-pfsense.log*`.
