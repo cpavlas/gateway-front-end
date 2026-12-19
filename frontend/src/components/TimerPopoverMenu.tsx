@@ -1,4 +1,4 @@
-import { Clock, PauseCircle, Sparkles, X } from 'lucide-react'
+import { Clock, Loader2, PauseCircle, Sparkles, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import {
   formatRemainingDuration,
@@ -48,9 +48,16 @@ export function TimerPopoverMenu({
 }: TimerPopoverMenuProps) {
   const [isOpen, setIsOpen] = useState(false)
   const [customMinutes, setCustomMinutes] = useState('45')
+  const [pendingActionText, setPendingActionText] = useState<string | null>(null)
   const [liveRemainingSeconds, setLiveRemainingSeconds] = useState<number>(
     activeOverride?.remaining_seconds ?? 0,
   )
+
+  useEffect(() => {
+    if (!isPending) {
+      setPendingActionText(null)
+    }
+  }, [isPending])
 
   useEffect(() => {
     if (!activeOverride) {
@@ -83,6 +90,7 @@ export function TimerPopoverMenu({
   }, [isOpen])
 
   const handleSelectPreset = (mode: 'pause' | 'bonus', preset: string) => {
+    setPendingActionText(`Applying timer for ${targetName}...`)
     onStartTimer({ mode, preset })
     setIsOpen(false)
   }
@@ -92,6 +100,7 @@ export function TimerPopoverMenu({
     if (!Number.isFinite(parsed) || parsed < 1 || parsed > 1440) {
       return
     }
+    setPendingActionText(`Applying timer for ${targetName}...`)
     onStartTimer({ mode, duration_minutes: parsed })
     setIsOpen(false)
   }
@@ -165,6 +174,7 @@ export function TimerPopoverMenu({
               disabled={isPending}
               onClick={(e) => {
                 e.stopPropagation()
+                setPendingActionText(`Canceling timer for ${targetName}...`)
                 onCancelTimer(activeOverride.id)
               }}
               title={`Cancel timer on ${targetName}`}
@@ -229,6 +239,7 @@ export function TimerPopoverMenu({
                   data-testid={`${testIdPrefix}modal-cancel-timer-${targetType}-${targetId}`}
                   disabled={isPending}
                   onClick={() => {
+                    setPendingActionText(`Canceling timer for ${targetName}...`)
                     onCancelTimer(activeOverride.id)
                     setIsOpen(false)
                   }}
@@ -312,6 +323,27 @@ export function TimerPopoverMenu({
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {isPending && pendingActionText && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="timer-processing-modal"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-xs"
+        >
+          <div className="flex w-full max-w-xs flex-col items-center gap-3 rounded-2xl border border-slate-700 bg-slate-900 px-6 py-5 text-center shadow-2xl">
+            <Loader2 className="h-7 w-7 animate-spin text-indigo-400" aria-hidden="true" />
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Updating Timer &amp; Firewall Policies
+              </h3>
+              <p className="mt-1 text-xs text-slate-300">{pendingActionText}</p>
+              <p className="mt-1 text-[11px] text-slate-400">
+                Synchronizing OPNsense firewall aliases and active states...
+              </p>
             </div>
           </div>
         </div>

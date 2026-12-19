@@ -49,6 +49,7 @@ from app.services.plex_service import fetch_plex_telemetry_for_analytics
 AppUsageKeyLiteral = Literal[
     "youtube",
     "plex",
+    "roblox",
     "netflix",
     "disney_plus",
     "twitch",
@@ -86,6 +87,7 @@ def _build_zero_app_usage(settings: Settings | None = None) -> list[AppUsageItem
     all_items = [
         AppUsageItem(app_key="youtube", display_name="YouTube"),
         AppUsageItem(app_key="plex", display_name="Plex"),
+        AppUsageItem(app_key="roblox", display_name="Roblox"),
         AppUsageItem(app_key="netflix", display_name="Netflix"),
         AppUsageItem(app_key="disney_plus", display_name="Disney+"),
         AppUsageItem(app_key="twitch", display_name="Twitch"),

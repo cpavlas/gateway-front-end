@@ -18,6 +18,7 @@ DEFAULT_ENV_PATH = REPO_ROOT / ".env"
 ALL_TELEMETRY_APP_KEYS: tuple[str, ...] = (
     "youtube",
     "plex",
+    "roblox",
     "netflix",
     "disney_plus",
     "twitch",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -34,6 +35,7 @@ VALID_AUDIT_LABELS = frozenset(
         "PERFORMANCE_ANALYSIS",
         "DEVICE_CONTROL",
         "YOUTUBE_CONTROL",
+        "APP_CONTROL",
         "GROUP_CONTROL",
         "TIMER_OVERRIDE",
         "SCHEDULE_CHANGE",
@@ -64,6 +66,13 @@ def infer_audit_label(action: str, audit_label: str | None = None) -> str:
         return "SETTINGS_CHANGE"
     if "youtube" in act:
         return "YOUTUBE_CONTROL"
+    if (
+        act.startswith("app_")
+        or act.startswith("app.")
+        or ".app_" in act
+        or "_app_" in act
+    ):
+        return "APP_CONTROL"
     if act.startswith("device"):
         return "DEVICE_CONTROL"
     if act.startswith("group"):
@@ -84,6 +93,20 @@ def infer_audit_label(action: str, audit_label: str | None = None) -> str:
 def utc_now() -> datetime:
     """Return timezone-aware UTC timestamp."""
     return datetime.now(UTC)
+
+
+def resolve_local_date_iso(
+    tz_name: str, now_utc: datetime | None = None
+) -> str:
+    """Return calendar date (`YYYY-MM-DD`) in `tz_name`, falling back to UTC."""
+    ref_utc = now_utc or utc_now()
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=UTC)
+    try:
+        tz = ZoneInfo((tz_name or "UTC").strip() or "UTC")
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = ZoneInfo("UTC")
+    return ref_utc.astimezone(tz).date().isoformat()
 
 
 def normalize_group_color(color: str | None) -> str:
@@ -513,15 +536,83 @@ def normalize_block_target_value(target_type: str, raw_value: str | None) -> str
 
 def validate_daily_youtube_limit_minutes(value: int | None) -> int | None:
     """Validate optional daily group YouTube watch time limit in minutes (1..1440)."""
+    return validate_daily_app_limit_minutes(
+        value, field_name="daily_youtube_limit_minutes"
+    )
+
+
+def validate_daily_app_limit_minutes(
+    value: int | None, *, field_name: str = "daily_limit_minutes"
+) -> int | None:
+    """Validate optional daily group application time limit in minutes (1..1440)."""
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("daily_youtube_limit_minutes must be an integer or null.")
+        raise ValueError(f"{field_name} must be an integer or null.")
     if value < 1 or value > 1440:
         raise ValueError(
-            "daily_youtube_limit_minutes must be between 1 and 1440 minutes (24 hours)."
+            f"{field_name} must be between 1 and 1440 minutes (24 hours)."
         )
     return value
+
+
+class GroupAppPolicy(Base):
+    """Per-group extensible application tracking, quota & manual control policy (`FB-P20-001`)."""
+
+    __tablename__ = "group_app_policies"
+    __table_args__ = (
+        UniqueConstraint("group_id", "app_key", name="uq_group_app_policy"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("device_groups.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    app_key: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    daily_limit_minutes: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, default=None
+    )
+    is_manually_blocked: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    quota_bypassed_date: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, default=None
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class DeviceAppState(Base):
+    """Per-device enforcement state for non-global controllable apps (`FB-P20-001`)."""
+
+    __tablename__ = "device_app_states"
+    __table_args__ = (
+        UniqueConstraint("device_id", "app_key", name="uq_device_app_state"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    device_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    app_key: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    is_blocked: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, index=True
+    )
+    block_reason: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
 
 
 class BlockedTarget(Base):

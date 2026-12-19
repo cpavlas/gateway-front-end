@@ -121,11 +121,13 @@ export const GroupAnalyticsDrawer: React.FC<GroupAnalyticsDrawerProps> = ({
         ? apiClient.blockGroupYoutube(groupId)
         : apiClient.unblockGroupYoutube(groupId)
     },
-    onSuccess: () => {
+    onSuccess: async () => {
       setActionBanner(null)
-      void queryClient.invalidateQueries({ queryKey: ['groups'] })
-      void queryClient.invalidateQueries({ queryKey: ['devices'] })
-      void queryClient.invalidateQueries({ queryKey: ['groupAnalytics', groupId] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['groups'] }),
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+        queryClient.invalidateQueries({ queryKey: ['groupAnalytics', groupId] }),
+      ])
     },
     onError: (err: unknown) => {
       setActionBanner(
@@ -139,11 +141,13 @@ export const GroupAnalyticsDrawer: React.FC<GroupAnalyticsDrawerProps> = ({
       if (!groupId) throw new Error('No group selected')
       return apiClient.startGroupTimer(groupId, payload)
     },
-    onSuccess: () => {
+    onSuccess: async () => {
       setActionBanner(null)
-      void queryClient.invalidateQueries({ queryKey: ['groups'] })
-      void queryClient.invalidateQueries({ queryKey: ['devices'] })
-      void queryClient.invalidateQueries({ queryKey: ['groupAnalytics', groupId] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['groups'] }),
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+        queryClient.invalidateQueries({ queryKey: ['groupAnalytics', groupId] }),
+      ])
     },
     onError: (err: unknown) => {
       setActionBanner(
@@ -154,11 +158,13 @@ export const GroupAnalyticsDrawer: React.FC<GroupAnalyticsDrawerProps> = ({
 
   const cancelTimerMutation = useMutation({
     mutationFn: (overrideId: number) => apiClient.cancelTimer(overrideId, true),
-    onSuccess: () => {
+    onSuccess: async () => {
       setActionBanner(null)
-      void queryClient.invalidateQueries({ queryKey: ['groups'] })
-      void queryClient.invalidateQueries({ queryKey: ['devices'] })
-      void queryClient.invalidateQueries({ queryKey: ['groupAnalytics', groupId] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['groups'] }),
+        queryClient.invalidateQueries({ queryKey: ['devices'] }),
+        queryClient.invalidateQueries({ queryKey: ['groupAnalytics', groupId] }),
+      ])
     },
     onError: (err: unknown) => {
       setActionBanner(
@@ -552,7 +558,9 @@ export const GroupAnalyticsDrawer: React.FC<GroupAnalyticsDrawerProps> = ({
                         ? 'text-rose-400'
                         : isPlex
                           ? 'text-amber-400'
-                          : app.app_key === 'netflix'
+                          : app.app_key === 'roblox'
+                            ? 'text-sky-400'
+                            : app.app_key === 'netflix'
                             ? 'text-red-400'
                             : app.app_key === 'disney_plus'
                               ? 'text-cyan-400'

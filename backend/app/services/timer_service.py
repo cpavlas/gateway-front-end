@@ -14,11 +14,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.opnsense import OPNsenseClient
 from app.config import Settings
+from app.core.app_registry import (
+    get_controllable_app,
+    get_policy_reconcile_lock,
+    is_controllable_app_key,
+    list_non_global_controllable_apps,
+)
 from app.models import (
     AuditLog,
     Device,
+    DeviceAppState,
     DeviceGroup,
     DeviceGroupMembership,
+    GroupAppPolicy,
     TemporaryOverride,
     normalize_override_mode,
     utc_now,
@@ -506,16 +514,41 @@ async def start_device_override(
         payload, settings.tz, now_aware
     )
 
-    if mode == "pause":
-        action_res = await block_device_internet(
-            db,
-            opnsense,
-            settings,
-            device_id,
-            actor=f"timer ({actor})",
-            client_ip=client_ip,
-        )
-    else:
+    async with get_policy_reconcile_lock():
+        if mode == "pause":
+            action_res = await block_device_internet(
+                db,
+                opnsense,
+                settings,
+                device_id,
+                actor=f"timer ({actor})",
+                client_ip=client_ip,
+            )
+            await cancel_active_overrides_for_device(db, device_id, now_aware)
+            target_addr = action_res.device.ipv4_address or action_res.device.mac_address
+            override, audit = _create_override_and_audit_objects(
+                target_type="device",
+                device_id=device_id,
+                group_id=None,
+                target_label=f"{action_res.device.effective_name} ({target_addr})",
+                mode=mode,
+                minutes=minutes,
+                actor=actor,
+                reason=reason,
+                now_aware=now_aware,
+                expires_utc=expires_utc,
+            )
+            db.add(override)
+            db.add(audit)
+            await db.commit()
+            await db.refresh(override)
+            return build_override_info(
+                override,
+                target_name=action_res.device.effective_name,
+                now_utc=now_aware,
+            )
+
+        # Bonus mode: held under get_policy_reconcile_lock(), so reconciler cannot race.
         action_res = await unblock_device_internet(
             db,
             opnsense,
@@ -533,30 +566,51 @@ async def start_device_override(
         if dev_row is not None and dev_row.is_youtube_blocked:
             dev_row.is_youtube_blocked = False
             dev_row.updated_at = now_aware
-
-    await cancel_active_overrides_for_device(db, device_id, now_aware)
-    target_addr = action_res.device.ipv4_address or action_res.device.mac_address
-    override, audit = _create_override_and_audit_objects(
-        target_type="device",
-        device_id=device_id,
-        group_id=None,
-        target_label=f"{action_res.device.effective_name} ({target_addr})",
-        mode=mode,
-        minutes=minutes,
-        actor=actor,
-        reason=reason,
-        now_aware=now_aware,
-        expires_utc=expires_utc,
-    )
-    db.add(override)
-    db.add(audit)
-    await db.commit()
-    await db.refresh(override)
-    return build_override_info(
-        override,
-        target_name=action_res.device.effective_name,
-        now_utc=now_aware,
-    )
+        app_states = list(
+            (
+                await db.execute(
+                    select(DeviceAppState).where(
+                        DeviceAppState.device_id == device_id,
+                        DeviceAppState.is_blocked.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for st in app_states:
+            if action_res.device.ipv4_address and is_controllable_app_key(st.app_key):
+                with suppress(Exception):
+                    await opnsense.remove_ip_from_app_block_alias(
+                        get_controllable_app(st.app_key),
+                        action_res.device.ipv4_address,
+                    )
+            st.is_blocked = False
+            st.block_reason = ""
+            st.updated_at = now_aware
+        await cancel_active_overrides_for_device(db, device_id, now_aware)
+        target_addr = action_res.device.ipv4_address or action_res.device.mac_address
+        override, audit = _create_override_and_audit_objects(
+            target_type="device",
+            device_id=device_id,
+            group_id=None,
+            target_label=f"{action_res.device.effective_name} ({target_addr})",
+            mode=mode,
+            minutes=minutes,
+            actor=actor,
+            reason=reason,
+            now_aware=now_aware,
+            expires_utc=expires_utc,
+        )
+        db.add(override)
+        db.add(audit)
+        await db.commit()
+        await db.refresh(override)
+        return build_override_info(
+            override,
+            target_name=action_res.device.effective_name,
+            now_utc=now_aware,
+        )
 
 
 async def start_group_override(
@@ -581,16 +635,40 @@ async def start_group_override(
         payload, settings.tz, now_aware
     )
 
-    if mode == "pause":
-        action_res = await block_group_internet(
-            db,
-            opnsense,
-            settings,
-            group_id,
-            actor=f"timer ({actor})",
-            client_ip=client_ip,
-        )
-    else:
+    async with get_policy_reconcile_lock():
+        if mode == "pause":
+            action_res = await block_group_internet(
+                db,
+                opnsense,
+                settings,
+                group_id,
+                actor=f"timer ({actor})",
+                client_ip=client_ip,
+            )
+            await cancel_active_overrides_for_group(db, group_id, now_aware)
+            override, audit = _create_override_and_audit_objects(
+                target_type="group",
+                device_id=None,
+                group_id=group_id,
+                target_label=f"Group '{action_res.group.name}' (id={group_id})",
+                mode=mode,
+                minutes=minutes,
+                actor=actor,
+                reason=reason,
+                now_aware=now_aware,
+                expires_utc=expires_utc,
+            )
+            db.add(override)
+            db.add(audit)
+            await db.commit()
+            await db.refresh(override)
+            return build_override_info(
+                override,
+                target_name=action_res.group.name,
+                now_utc=now_aware,
+            )
+
+        # Bonus mode: held under get_policy_reconcile_lock(), so reconciler cannot race.
         action_res = await unblock_group_internet(
             db,
             opnsense,
@@ -610,9 +688,15 @@ async def start_group_override(
             .scalars()
             .all()
         )
+        current_yt_ips: set[str] | None = None
+        if hasattr(opnsense, "list_youtube_blocked_ips"):
+            with suppress(Exception):
+                current_yt_ips = set(await opnsense.list_youtube_blocked_ips())
         for member in member_devs:
             if member.ipv4_address and (
-                member.is_youtube_blocked or action_res.group.daily_youtube_limit_minutes
+                member.is_youtube_blocked
+                or action_res.group.daily_youtube_limit_minutes
+                or (current_yt_ips is not None and member.ipv4_address in current_yt_ips)
             ):
                 with suppress(Exception):
                     await opnsense.remove_ip_from_youtube_block_alias(member.ipv4_address)
@@ -620,28 +704,92 @@ async def start_group_override(
                 member.is_youtube_blocked = False
                 member.updated_at = now_aware
 
-    await cancel_active_overrides_for_group(db, group_id, now_aware)
-    override, audit = _create_override_and_audit_objects(
-        target_type="group",
-        device_id=None,
-        group_id=group_id,
-        target_label=f"Group '{action_res.group.name}' (id={group_id})",
-        mode=mode,
-        minutes=minutes,
-        actor=actor,
-        reason=reason,
-        now_aware=now_aware,
-        expires_utc=expires_utc,
-    )
-    db.add(override)
-    db.add(audit)
-    await db.commit()
-    await db.refresh(override)
-    return build_override_info(
-        override,
-        target_name=action_res.group.name,
-        now_utc=now_aware,
-    )
+        member_ids = [m.id for m in member_devs]
+        if member_ids:
+            group_pols = {
+                p.app_key: p
+                for p in (
+                    await db.execute(
+                        select(GroupAppPolicy).where(
+                            GroupAppPolicy.group_id == group_id,
+                            GroupAppPolicy.is_enabled.is_(True),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            }
+            app_states = list(
+                (
+                    await db.execute(
+                        select(DeviceAppState).where(
+                            DeviceAppState.device_id.in_(member_ids),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            states_by_app: dict[str, list[DeviceAppState]] = {}
+            for st in app_states:
+                states_by_app.setdefault(st.app_key, []).append(st)
+
+            for spec in list_non_global_controllable_apps():
+                pol = group_pols.get(spec.app_key)
+                spec_states = states_by_app.get(spec.app_key, [])
+                has_blocked_state = any(st.is_blocked for st in spec_states)
+                if pol is None and not has_blocked_state:
+                    continue
+                if pol is not None and pol.is_manually_blocked:
+                    pol.is_manually_blocked = False
+                    pol.updated_at = now_aware
+                current_app_ips: set[str] | None = None
+                if hasattr(opnsense, "list_app_blocked_ips"):
+                    with suppress(Exception):
+                        current_app_ips = set(await opnsense.list_app_blocked_ips(spec))
+                for member in member_devs:
+                    m_ip = member.ipv4_address
+                    if not m_ip:
+                        continue
+                    should_remove = (
+                        current_app_ips is None
+                        or m_ip in current_app_ips
+                        or any(
+                            st.device_id == member.id and st.is_blocked
+                            for st in spec_states
+                        )
+                    )
+                    if should_remove:
+                        with suppress(Exception):
+                            await opnsense.remove_ip_from_app_block_alias(spec, m_ip)
+                for st in spec_states:
+                    if st.is_blocked or st.block_reason:
+                        st.is_blocked = False
+                        st.block_reason = ""
+                        st.updated_at = now_aware
+
+        await cancel_active_overrides_for_group(db, group_id, now_aware)
+        override, audit = _create_override_and_audit_objects(
+            target_type="group",
+            device_id=None,
+            group_id=group_id,
+            target_label=f"Group '{action_res.group.name}' (id={group_id})",
+            mode=mode,
+            minutes=minutes,
+            actor=actor,
+            reason=reason,
+            now_aware=now_aware,
+            expires_utc=expires_utc,
+        )
+        db.add(override)
+        db.add(audit)
+        await db.commit()
+        await db.refresh(override)
+        return build_override_info(
+            override,
+            target_name=action_res.group.name,
+            now_utc=now_aware,
+        )
 
 
 async def cancel_override(
@@ -656,100 +804,75 @@ async def cancel_override(
     now_utc: datetime | None = None,
 ) -> TimerCancelResponse:
     """Cancel an active temporary override by ID and optionally revert its OPNsense state."""
-    from app.services.device_service import (
-        block_device_internet,
-        unblock_device_internet,
-    )
-    from app.services.group_service import (
-        block_group_internet,
-        unblock_group_internet,
-    )
+    from app.services.device_service import unblock_device_internet
+    from app.services.group_service import unblock_group_internet
 
     now_aware = ensure_utc(now_utc or utc_now())
-    override = (
-        await db.execute(
-            select(TemporaryOverride).where(TemporaryOverride.id == override_id)
-        )
-    ).scalar_one_or_none()
-
-    if not override:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Temporary override {override_id} not found.",
-        )
-
-    override.is_active = False
-    override.cancelled_at = now_aware
-    warnings: list[str] = []
-    reverted = False
-
-    if revert_state:
-        if override.target_type == "device" and override.device_id is not None:
-            if override.mode == "pause":
-                res = await unblock_device_internet(
-                    db,
-                    opnsense,
-                    settings,
-                    override.device_id,
-                    actor=f"timer ({actor})",
-                    client_ip=client_ip,
-                )
-                if res.warning:
-                    warnings.append(res.warning)
-                reverted = True
-            else:
-                res = await block_device_internet(
-                    db,
-                    opnsense,
-                    settings,
-                    override.device_id,
-                    actor=f"timer ({actor})",
-                    client_ip=client_ip,
-                )
-                if res.warning:
-                    warnings.append(res.warning)
-                reverted = True
-        elif override.target_type == "group" and override.group_id is not None:
-            if override.mode == "pause":
-                grp_res = await unblock_group_internet(
-                    db,
-                    opnsense,
-                    settings,
-                    override.group_id,
-                    actor=f"timer ({actor})",
-                    client_ip=client_ip,
-                )
-                warnings.extend(grp_res.warnings)
-                reverted = True
-            else:
-                grp_res = await block_group_internet(
-                    db,
-                    opnsense,
-                    settings,
-                    override.group_id,
-                    actor=f"timer ({actor})",
-                    client_ip=client_ip,
-                )
-                warnings.extend(grp_res.warnings)
-                reverted = True
-
-    audit, resp = _finalize_cancelled_override(
-        override,
-        actor=actor,
-        reverted=reverted,
-        warnings=warnings,
-        now_aware=now_aware,
-    )
-    db.add(audit)
-    await db.commit()
-    if reverted:
-        from app.services.schedule_service import reconcile_schedules_and_policies
-
-        with suppress(Exception):
-            await reconcile_schedules_and_policies(
-                db, opnsense, settings, now_utc=now_aware
+    async with get_policy_reconcile_lock():
+        override = (
+            await db.execute(
+                select(TemporaryOverride).where(TemporaryOverride.id == override_id)
             )
-    return resp
+        ).scalar_one_or_none()
+
+        if not override:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Temporary override {override_id} not found.",
+            )
+
+        override.is_active = False
+        override.cancelled_at = now_aware
+        warnings: list[str] = []
+        reverted = False
+
+        if revert_state:
+            if override.mode == "pause":
+                if override.target_type == "device" and override.device_id is not None:
+                    res = await unblock_device_internet(
+                        db,
+                        opnsense,
+                        settings,
+                        override.device_id,
+                        actor=f"timer ({actor})",
+                        client_ip=client_ip,
+                    )
+                    if res.warning:
+                        warnings.append(res.warning)
+                    reverted = True
+                elif override.target_type == "group" and override.group_id is not None:
+                    grp_res = await unblock_group_internet(
+                        db,
+                        opnsense,
+                        settings,
+                        override.group_id,
+                        actor=f"timer ({actor})",
+                        client_ip=client_ip,
+                    )
+                    warnings.extend(grp_res.warnings)
+                    reverted = True
+            else:
+                # Bonus cancel: do NOT blindly block full internet (BUG-P20-003). Let the
+                # 5-tier policy engine re-enforce full internet schedules OR app quotas cleanly.
+                reverted = True
+
+        audit, resp = _finalize_cancelled_override(
+            override,
+            actor=actor,
+            reverted=reverted,
+            warnings=warnings,
+            now_aware=now_aware,
+        )
+        db.add(audit)
+        await db.commit()
+        if reverted:
+            from app.services.schedule_service import reconcile_schedules_and_policies
+
+            with suppress(Exception):
+                await reconcile_schedules_and_policies(
+                    db, opnsense, settings, now_utc=now_aware
+                )
+        return resp
 
 
 async def reconcile_expired_overrides(

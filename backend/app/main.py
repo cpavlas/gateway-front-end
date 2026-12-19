@@ -26,6 +26,7 @@ from app.api.users import router as users_router
 from app.clients.elasticsearch import ElasticsearchServiceClient
 from app.clients.opnsense import OPNsenseClient
 from app.config import apply_runtime_overrides, get_settings
+from app.core.app_registry import get_policy_reconcile_lock
 from app.db import dispose_db, get_session_factory, init_db
 from app.services.analytics_service import (
     get_analytics_cache,
@@ -54,13 +55,14 @@ async def run_scheduled_override_reconciliation() -> None:
             if effective_settings.app_env != "testing" and es_key not in ("", "changeme")
             else None
         )
-        await reconcile_expired_overrides(session, opnsense, effective_settings)
-        await reconcile_schedules_and_policies(
-            session,
-            opnsense,
-            effective_settings,
-            es_client=es_client,
-        )
+        async with get_policy_reconcile_lock():
+            await reconcile_expired_overrides(session, opnsense, effective_settings)
+            await reconcile_schedules_and_policies(
+                session,
+                opnsense,
+                effective_settings,
+                es_client=es_client,
+            )
 
 
 async def run_plex_session_poller() -> int:

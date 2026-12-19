@@ -1,12 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Check, Search, Trash2, Users, X } from 'lucide-react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Check, Gamepad2, Search, Trash2, Users, X } from 'lucide-react'
 import {
   apiClient,
+  type ControllableAppMeta,
   type DeviceItem,
+  type GroupAppPolicyInput,
   type GroupColor,
   type GroupItem,
 } from '../api/client'
+
+const FALLBACK_NON_GLOBAL_APPS: ControllableAppMeta[] = [
+  {
+    app_key: 'roblox',
+    display_name: 'Roblox',
+    show_global_quick_toggle: false,
+  },
+]
 
 interface GroupFormModalProps {
   isOpen: boolean
@@ -79,17 +89,42 @@ export const GroupFormModal: React.FC<GroupFormModalProps> = ({
   const [colorBadge, setColorBadge] = useState<GroupColor>('indigo')
   const [selectedDeviceIds, setSelectedDeviceIds] = useState<number[]>([])
   const [dailyYoutubeLimitMinutes, setDailyYoutubeLimitMinutes] = useState<number | null>(null)
+  const [appPoliciesDraft, setAppPoliciesDraft] = useState<Record<string, GroupAppPolicyInput>>({})
   const [memberSearch, setMemberSearch] = useState('')
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
+  const { data: controllableAppsData } = useQuery({
+    queryKey: ['controllableApps'],
+    queryFn: () => apiClient.getControllableApps(),
+    staleTime: 5 * 60_000,
+    retry: false,
+  })
+
+  const nonGlobalApps = useMemo(() => {
+    const apiApps = (controllableAppsData?.apps ?? []).filter(
+      (app) => !app.show_global_quick_toggle,
+    )
+    return apiApps.length > 0 ? apiApps : FALLBACK_NON_GLOBAL_APPS
+  }, [controllableAppsData])
+
   useEffect(() => {
     if (!isOpen) return
+    const nextDraft: Record<string, GroupAppPolicyInput> = {}
     if (editingGroup) {
       setName(editingGroup.name)
       setDescription(editingGroup.description ?? '')
       setColorBadge((editingGroup.color_badge as GroupColor) || 'indigo')
       setSelectedDeviceIds(editingGroup.member_device_ids ?? [])
       setDailyYoutubeLimitMinutes(editingGroup.daily_youtube_limit_minutes ?? null)
+      for (const pol of editingGroup.app_policies ?? []) {
+        if (pol.app_key === 'youtube') continue
+        nextDraft[pol.app_key] = {
+          app_key: pol.app_key,
+          is_enabled: Boolean(pol.is_enabled),
+          daily_limit_minutes: pol.daily_limit_minutes ?? null,
+          is_manually_blocked: Boolean(pol.is_manually_blocked),
+        }
+      }
     } else {
       setName('')
       setDescription('')
@@ -97,6 +132,7 @@ export const GroupFormModal: React.FC<GroupFormModalProps> = ({
       setSelectedDeviceIds([])
       setDailyYoutubeLimitMinutes(null)
     }
+    setAppPoliciesDraft(nextDraft)
     setMemberSearch('')
     setErrorMessage(null)
   }, [isOpen, editingGroup])
@@ -133,6 +169,17 @@ export const GroupFormModal: React.FC<GroupFormModalProps> = ({
       if (!cleanedName) {
         throw new Error('Group name is required.')
       }
+      const appPoliciesPayload: GroupAppPolicyInput[] = nonGlobalApps
+        .filter((app) => app.app_key in appPoliciesDraft)
+        .map((app) => {
+          const item = appPoliciesDraft[app.app_key]
+          return {
+            app_key: app.app_key,
+            is_enabled: Boolean(item.is_enabled),
+            daily_limit_minutes: item.is_enabled ? (item.daily_limit_minutes ?? null) : null,
+            is_manually_blocked: item.is_enabled ? Boolean(item.is_manually_blocked) : false,
+          }
+        })
       if (editingGroup) {
         return await apiClient.updateGroup(editingGroup.id, {
           name: cleanedName,
@@ -140,6 +187,7 @@ export const GroupFormModal: React.FC<GroupFormModalProps> = ({
           color_badge: colorBadge,
           device_ids: selectedDeviceIds,
           daily_youtube_limit_minutes: dailyYoutubeLimitMinutes,
+          app_policies: appPoliciesPayload,
         })
       }
       return await apiClient.createGroup({
@@ -148,6 +196,7 @@ export const GroupFormModal: React.FC<GroupFormModalProps> = ({
         color_badge: colorBadge,
         device_ids: selectedDeviceIds,
         daily_youtube_limit_minutes: dailyYoutubeLimitMinutes,
+        app_policies: appPoliciesPayload,
       })
     },
     onSuccess: () => {
@@ -368,6 +417,164 @@ export const GroupFormModal: React.FC<GroupFormModalProps> = ({
                 />
                 <span className="text-xs text-slate-400">min / day</span>
               </div>
+            </div>
+          </div>
+
+          {/* Extensible Application Tracking & Daily Limits (FB-P20-001) */}
+          <div
+            data-testid="group-app-policies-section"
+            className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 space-y-3"
+          >
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                Application Tracking &amp; Daily Limits
+              </h3>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                Opt-in per-profile tracking and time quotas for specific apps (e.g., Roblox).
+                Apps enabled here appear as an inline Enable / Disable pill on this group card.
+              </p>
+            </div>
+            <div className="space-y-2.5">
+              {nonGlobalApps.map((app) => {
+                const current = appPoliciesDraft[app.app_key] ?? {
+                  app_key: app.app_key,
+                  is_enabled: false,
+                  daily_limit_minutes: null,
+                  is_manually_blocked: false,
+                }
+                const limitVal = current.daily_limit_minutes ?? null
+                return (
+                  <div
+                    key={app.app_key}
+                    data-testid={`group-app-policy-row-${app.app_key}`}
+                    className="rounded-lg border border-slate-800/90 bg-slate-900/70 p-3 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-100">
+                        <input
+                          type="checkbox"
+                          data-testid={`group-app-enabled-${app.app_key}`}
+                          checked={Boolean(current.is_enabled)}
+                          onChange={(e) => {
+                            const checked = e.target.checked
+                            setAppPoliciesDraft((prev) => ({
+                              ...prev,
+                              [app.app_key]: {
+                                ...current,
+                                app_key: app.app_key,
+                                is_enabled: checked,
+                              },
+                            }))
+                          }}
+                          className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-sky-500"
+                        />
+                        <Gamepad2 className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                        <span>Enable {app.display_name} Tracking &amp; Limits</span>
+                      </label>
+
+                      {current.is_enabled && (
+                        <button
+                          type="button"
+                          data-testid={`group-app-manual-block-${app.app_key}`}
+                          aria-pressed={Boolean(current.is_manually_blocked)}
+                          onClick={() =>
+                            setAppPoliciesDraft((prev) => ({
+                              ...prev,
+                              [app.app_key]: {
+                                ...current,
+                                app_key: app.app_key,
+                                is_manually_blocked: !current.is_manually_blocked,
+                              },
+                            }))
+                          }
+                          className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                            current.is_manually_blocked
+                              ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                              : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                          }`}
+                        >
+                          {current.is_manually_blocked
+                            ? `${app.display_name}: Disabled`
+                            : `${app.display_name}: Allowed`}
+                        </button>
+                      )}
+                    </div>
+
+                    {current.is_enabled && (
+                      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                        <select
+                          data-testid={`group-app-limit-select-${app.app_key}`}
+                          aria-label={`Daily ${app.display_name} limit preset`}
+                          value={
+                            limitVal === null
+                              ? 'none'
+                              : [30, 60, 90, 120, 180].includes(limitVal)
+                                ? String(limitVal)
+                                : 'custom'
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value
+                            const nextLimit =
+                              val === 'none'
+                                ? null
+                                : val === 'custom'
+                                  ? (limitVal ?? 45)
+                                  : Number(val)
+                            setAppPoliciesDraft((prev) => ({
+                              ...prev,
+                              [app.app_key]: {
+                                ...current,
+                                app_key: app.app_key,
+                                daily_limit_minutes: nextLimit,
+                              },
+                            }))
+                          }}
+                          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                        >
+                          <option value="none">None (Unlimited)</option>
+                          <option value="30">30m / day</option>
+                          <option value="60">1h / day (60m)</option>
+                          <option value="90">1.5h / day (90m)</option>
+                          <option value="120">2h / day (120m)</option>
+                          <option value="180">3h / day (180m)</option>
+                          <option value="custom">Custom minutes...</option>
+                        </select>
+
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min={1}
+                            max={1440}
+                            step={1}
+                            data-testid={`group-app-limit-input-${app.app_key}`}
+                            aria-label={`Daily ${app.display_name} limit in minutes`}
+                            placeholder="Unlimited"
+                            value={limitVal ?? ''}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim()
+                              const parsed = raw ? Number.parseInt(raw, 10) : null
+                              const nextLimit =
+                                parsed === null || Number.isNaN(parsed)
+                                  ? null
+                                  : Math.max(1, Math.min(1440, parsed))
+                              setAppPoliciesDraft((prev) => ({
+                                ...prev,
+                                [app.app_key]: {
+                                  ...current,
+                                  app_key: app.app_key,
+                                  daily_limit_minutes: nextLimit,
+                                },
+                              }))
+                            }}
+                            className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                          />
+                          <span className="text-xs text-slate-400">min / day</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
             </div>
           </div>
 

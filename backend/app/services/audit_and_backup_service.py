@@ -10,12 +10,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.app_registry import is_controllable_app_key
 from app.models import (
     AuditLog,
     BlockedTarget,
     Device,
     DeviceGroup,
     DeviceGroupMembership,
+    GroupAppPolicy,
     format_days_of_week,
     infer_audit_label,
     normalize_block_scope_type,
@@ -75,6 +77,15 @@ class ConfigBackupDeviceItem(BaseModel):
     is_archived: bool = False
 
 
+class ConfigBackupGroupAppPolicyItem(BaseModel):
+    """Exported per-group extensible application policy (`FB-P20-001`)."""
+
+    app_key: str = Field(..., min_length=1, max_length=32)
+    is_enabled: bool = True
+    daily_limit_minutes: int | None = Field(default=None, ge=1, le=1440)
+    is_manually_blocked: bool = False
+
+
 class ConfigBackupGroupItem(BaseModel):
     """Exported device group/profile and member MAC addresses."""
 
@@ -84,6 +95,7 @@ class ConfigBackupGroupItem(BaseModel):
     icon: str = "users"
     daily_youtube_limit_minutes: int | None = Field(default=None, ge=1, le=1440)
     member_macs: list[str] = Field(default_factory=list)
+    app_policies: list[ConfigBackupGroupAppPolicyItem] = Field(default_factory=list)
 
 
 class ConfigBackupBlockedTargetItem(BaseModel):
@@ -110,7 +122,7 @@ class ConfigBackupScheduleItem(BaseModel):
     start_time: str
     end_time: str
     timezone: str = "America/Los_Angeles"
-    block_mode: Literal["internet", "youtube"] = "internet"
+    block_mode: str = "internet"
     is_enabled: bool = True
 
 
@@ -217,6 +229,7 @@ def assemble_backup_payload(
     memberships: list[DeviceGroupMembership],
     schedules: list[Schedule],
     blocked_targets: list[BlockedTarget] | None = None,
+    group_app_policies: list[GroupAppPolicy] | None = None,
 ) -> ConfigBackupPayload:
     """Assemble a secret-free `ConfigBackupPayload` from SQLite ORM rows."""
     dev_by_id: dict[int, Device] = {d.id: d for d in devices}
@@ -241,6 +254,22 @@ def assemble_backup_payload(
         if dev is not None and m.group_id in macs_by_group:
             macs_by_group[m.group_id].append(dev.mac_address)
 
+    policies_by_group: dict[int, list[ConfigBackupGroupAppPolicyItem]] = {
+        g.id: [] for g in groups
+    }
+    for pol in sorted(
+        group_app_policies or [], key=lambda item: (item.group_id, item.app_key)
+    ):
+        if pol.group_id in policies_by_group:
+            policies_by_group[pol.group_id].append(
+                ConfigBackupGroupAppPolicyItem(
+                    app_key=pol.app_key,
+                    is_enabled=bool(pol.is_enabled),
+                    daily_limit_minutes=pol.daily_limit_minutes,
+                    is_manually_blocked=bool(pol.is_manually_blocked),
+                )
+            )
+
     backup_groups = [
         ConfigBackupGroupItem(
             name=g.name,
@@ -249,6 +278,7 @@ def assemble_backup_payload(
             icon=g.icon,
             daily_youtube_limit_minutes=getattr(g, "daily_youtube_limit_minutes", None),
             member_macs=sorted(set(macs_by_group.get(g.id, []))),
+            app_policies=policies_by_group.get(g.id, []),
         )
         for g in sorted(groups, key=lambda item: item.name.lower())
     ]
@@ -272,8 +302,10 @@ def assemble_backup_payload(
                 end_time=s.end_time,
                 timezone=s.timezone,
                 block_mode=(
-                    "youtube"
-                    if getattr(s, "block_mode", "internet") == "youtube"
+                    str(getattr(s, "block_mode", "internet")).strip().lower()
+                    if is_controllable_app_key(
+                        str(getattr(s, "block_mode", "internet")).strip().lower()
+                    )
                     else "internet"
                 ),
                 is_enabled=bool(s.is_enabled),
@@ -473,7 +505,8 @@ def prepare_restored_schedules(
         if target_dev_id is None and target_grp_id is None:
             continue
 
-        sched_mode = "youtube" if s_item.block_mode == "youtube" else "internet"
+        raw_mode = str(s_item.block_mode or "internet").strip().lower()
+        sched_mode = raw_mode if is_controllable_app_key(raw_mode) else "internet"
         sched = sched_by_name.get(clean_sched_name.lower())
         if sched is None:
             sched = Schedule(
@@ -600,12 +633,14 @@ async def export_configuration_backup(db: AsyncSession) -> ConfigBackupPayload:
     memberships = list((await db.execute(select(DeviceGroupMembership))).scalars().all())
     schedules = list((await db.execute(select(Schedule))).scalars().all())
     blocked_targets = list((await db.execute(select(BlockedTarget))).scalars().all())
+    group_app_policies = list((await db.execute(select(GroupAppPolicy))).scalars().all())
     return assemble_backup_payload(
         devices,
         groups,
         memberships,
         schedules,
         blocked_targets=blocked_targets,
+        group_app_policies=group_app_policies,
     )
 
 
@@ -648,6 +683,25 @@ async def restore_configuration_backup(
                         group_id=grp.id,
                         device_id=member_dev.id,
                         created_at=now,
+                    )
+                )
+        if g_item.app_policies:
+            await db.execute(
+                delete(GroupAppPolicy).where(GroupAppPolicy.group_id == grp.id)
+            )
+            for p_item in g_item.app_policies:
+                app_k = p_item.app_key.strip().lower()
+                if not is_controllable_app_key(app_k):
+                    continue
+                db.add(
+                    GroupAppPolicy(
+                        group_id=grp.id,
+                        app_key=app_k,
+                        is_enabled=bool(p_item.is_enabled),
+                        daily_limit_minutes=p_item.daily_limit_minutes,
+                        is_manually_blocked=bool(p_item.is_manually_blocked),
+                        created_at=now,
+                        updated_at=now,
                     )
                 )
 

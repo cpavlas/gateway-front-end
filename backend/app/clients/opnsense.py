@@ -15,6 +15,11 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.config import Settings
+from app.core.app_registry import (
+    ControllableAppSpec,
+    normalize_app_alias_domains,
+    plan_app_domains_alias_sync,
+)
 
 WELL_KNOWN_PORT_DESCRIPTIONS: dict[int, str] = {
     22: "SSH Server",
@@ -711,6 +716,273 @@ class OPNsenseClient:
         try:
             return await self.remove_ip_from_block_alias(
                 valid_ip, alias_name=self._youtube_block_alias
+            )
+        except OPNsenseClientError as exc:
+            if exc.status_code in (400, 404):
+                return []
+            raise
+
+    async def ensure_app_block_aliases_exist(
+        self, spec: ControllableAppSpec
+    ) -> dict[str, Any]:
+        """Ensure per-app OPNsense aliases exist (`devices`, `domains`, optional `asns`)."""
+        created_aliases: list[str] = []
+        alias_defs: list[tuple[str, str, str, str]] = [
+            (
+                spec.devices_alias,
+                "host",
+                "",
+                f"{spec.display_name}-blocked LAN devices managed by Gateway Controller",
+            ),
+            (
+                spec.domains_alias,
+                "host",
+                "\n".join(normalize_app_alias_domains(spec, max_items=1000)),
+                f"{spec.display_name} destination domains managed by Gateway Controller",
+            ),
+        ]
+        if spec.asns_alias:
+            asn_lines = [
+                a.strip().upper().lstrip("AS")
+                for a in spec.default_asns
+                if a.strip()
+            ]
+            alias_defs.append(
+                (
+                    spec.asns_alias,
+                    "asn",
+                    "\n".join(asn_lines),
+                    f"{spec.display_name} destination ASNs managed by Gateway Controller",
+                )
+            )
+        async with self._create_http_client() as client:
+            for alias_name, alias_type, content, desc in alias_defs:
+                uuid_resp = await client.get(
+                    f"/api/firewall/alias/get_alias_uuid/{alias_name}"
+                )
+                uuid_val: str | None = None
+                if uuid_resp.status_code == 200:
+                    payload = uuid_resp.json()
+                    if isinstance(payload, dict) and payload.get("uuid"):
+                        uuid_val = str(payload["uuid"])
+                if uuid_val:
+                    continue
+                items = [line for line in content.splitlines() if line.strip()]
+                await self._upsert_alias_contents(
+                    client, alias_name, alias_type, items, desc
+                )
+                created_aliases.append(alias_name)
+            if created_aliases:
+                reconf_resp = await client.post(
+                    "/api/firewall/alias/reconfigure", json={}
+                )
+                self._raise_for_status(reconf_resp, "alias/reconfigure")
+        return {
+            "app_key": spec.app_key,
+            "devices_alias": spec.devices_alias,
+            "domains_alias": spec.domains_alias,
+            "asns_alias": spec.asns_alias,
+            "created_aliases": created_aliases,
+        }
+
+    async def sync_app_domains_alias(
+        self,
+        spec: ControllableAppSpec,
+        extra_domains: list[str] | None = None,
+        *,
+        resolve_runtime_ips: bool = True,
+    ) -> dict[str, Any]:
+        """Merge observed hostnames into `spec.domains_alias` and scrub non-domain entries."""
+        desired_domains = normalize_app_alias_domains(
+            spec, extra_domains, max_items=1000
+        )
+        added_ips: set[str] = set()
+        missing_domains: list[str] = []
+        removed_entries: list[str] = []
+        merged_domains: list[str] = []
+
+        async with self._create_http_client() as client:
+            uuid_resp = await client.get(
+                f"/api/firewall/alias/get_alias_uuid/{spec.domains_alias}"
+            )
+            uuid_val: str | None = None
+            if uuid_resp.status_code == 200:
+                payload = uuid_resp.json()
+                if isinstance(payload, dict) and payload.get("uuid"):
+                    uuid_val = str(payload["uuid"])
+            if not uuid_val:
+                await self.ensure_app_block_aliases_exist(spec)
+            uuid_val, alias_dict, existing_entries = await self._get_alias_uuid_and_item(
+                client, spec.domains_alias
+            )
+            merged_domains, missing_domains, removed_entries = (
+                plan_app_domains_alias_sync(
+                    spec, existing_entries, desired_domains, max_items=1000
+                )
+            )
+            if missing_domains or removed_entries:
+                upd_resp = await client.post(
+                    f"/api/firewall/alias/set_item/{uuid_val}",
+                    json=_build_alias_set_item_payload(
+                        alias_dict,
+                        spec.domains_alias,
+                        merged_domains,
+                        default_type="host",
+                        default_description=(
+                            f"{spec.display_name} destination domains managed by Gateway Controller"
+                        ),
+                    ),
+                )
+                self._raise_for_status(upd_resp, f"alias/set_item/{uuid_val}")
+                reconf_resp = await client.post(
+                    "/api/firewall/alias/reconfigure", json={}
+                )
+                self._raise_for_status(reconf_resp, "alias/reconfigure")
+
+            if (
+                missing_domains
+                and resolve_runtime_ips
+                and getattr(self._settings, "app_env", "") != "testing"
+            ):
+                sem = asyncio.Semaphore(25)
+
+                async def _resolve_host(hostname: str) -> list[str]:
+                    async with sem:
+                        try:
+                            infos = await asyncio.to_thread(
+                                socket.getaddrinfo, hostname, 443, socket.AF_INET
+                            )
+                            return [str(info[4][0]) for info in infos if info[4]]
+                        except Exception:
+                            return []
+
+                resolved_lists = await asyncio.gather(
+                    *[_resolve_host(h) for h in missing_domains]
+                )
+                for ip_list in resolved_lists:
+                    for raw_ip in ip_list:
+                        public_ip = is_global_public_ipv4(raw_ip)
+                        if public_ip:
+                            added_ips.add(public_ip)
+                for resolved_ip in sorted(added_ips):
+                    with suppress(Exception):
+                        await client.post(
+                            f"/api/firewall/alias_util/add/{spec.domains_alias}",
+                            json={"address": resolved_ip},
+                        )
+
+        return {
+            "app_key": spec.app_key,
+            "domains_alias": spec.domains_alias,
+            "added_domains": missing_domains,
+            "removed_entries": removed_entries,
+            "added_ips": sorted(added_ips),
+            "total_domains": len(merged_domains),
+        }
+
+    async def sync_app_asns_alias(
+        self, spec: ControllableAppSpec
+    ) -> dict[str, Any]:
+        """Ensure `spec.asns_alias` exists and contains all `spec.default_asns`."""
+        if not spec.asns_alias or not spec.default_asns:
+            return {
+                "app_key": spec.app_key,
+                "asns_alias": spec.asns_alias,
+                "asns": [],
+                "updated": False,
+            }
+        desired = [
+            raw.strip().upper().lstrip("AS")
+            for raw in spec.default_asns
+            if raw.strip().upper().lstrip("AS").isdigit()
+        ]
+        updated = False
+        async with self._create_http_client() as client:
+            uuid_resp = await client.get(
+                f"/api/firewall/alias/get_alias_uuid/{spec.asns_alias}"
+            )
+            uuid_val: str | None = None
+            if uuid_resp.status_code == 200:
+                payload = uuid_resp.json()
+                if isinstance(payload, dict) and payload.get("uuid"):
+                    uuid_val = str(payload["uuid"])
+            if not uuid_val:
+                await self._upsert_alias_contents(
+                    client,
+                    spec.asns_alias,
+                    "asn",
+                    desired,
+                    f"{spec.display_name} destination ASNs managed by Gateway Controller",
+                )
+                updated = True
+            else:
+                _u, _alias_dict, existing = await self._get_alias_uuid_and_item(
+                    client, spec.asns_alias
+                )
+                existing_norm = [
+                    x.strip().upper().lstrip("AS") for x in existing if x.strip()
+                ]
+                merged = list(dict.fromkeys([*existing_norm, *desired]))
+                if set(merged) != set(existing_norm):
+                    await self._upsert_alias_contents(
+                        client,
+                        spec.asns_alias,
+                        "asn",
+                        merged,
+                        f"{spec.display_name} destination ASNs managed by Gateway Controller",
+                    )
+                    updated = True
+                    desired = merged
+            if updated:
+                reconf_resp = await client.post(
+                    "/api/firewall/alias/reconfigure", json={}
+                )
+                self._raise_for_status(reconf_resp, "alias/reconfigure")
+        return {
+            "app_key": spec.app_key,
+            "asns_alias": spec.asns_alias,
+            "asns": desired,
+            "updated": updated,
+        }
+
+    async def list_app_blocked_ips(self, spec: ControllableAppSpec) -> list[str]:
+        """List IPv4 addresses currently in `spec.devices_alias`."""
+        try:
+            return await self.list_blocked_alias_ips(spec.devices_alias)
+        except OPNsenseClientError as exc:
+            if exc.status_code in (400, 404):
+                return []
+            raise
+
+    async def add_ip_to_app_block_alias(
+        self, spec: ControllableAppSpec, ip: str
+    ) -> list[str]:
+        """Add an IPv4 address to `spec.devices_alias` and sever active states."""
+        valid_ip = validate_ipv4_address(ip)
+        try:
+            ips = await self.add_ip_to_block_alias(
+                valid_ip, alias_name=spec.devices_alias
+            )
+        except OPNsenseClientError as exc:
+            if exc.status_code in (400, 404):
+                await self.ensure_app_block_aliases_exist(spec)
+                ips = await self.add_ip_to_block_alias(
+                    valid_ip, alias_name=spec.devices_alias
+                )
+            else:
+                raise
+        with suppress(Exception):
+            await self.kill_states_for_ip(valid_ip)
+        return ips
+
+    async def remove_ip_from_app_block_alias(
+        self, spec: ControllableAppSpec, ip: str
+    ) -> list[str]:
+        """Remove an IPv4 address from `spec.devices_alias`."""
+        valid_ip = validate_ipv4_address(ip)
+        try:
+            return await self.remove_ip_from_block_alias(
+                valid_ip, alias_name=spec.devices_alias
             )
         except OPNsenseClientError as exc:
             if exc.status_code in (400, 404):

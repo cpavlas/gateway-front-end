@@ -106,7 +106,7 @@ def test_app_telemetry_catalog_facebook_threads_and_config_filter(
         }
     }
     extracted = _extract_app_usage(fake_aggs)
-    assert len(extracted) == 9
+    assert len(extracted) == 10
     fb_item = next(item for item in extracted if item["app_key"] == "facebook_threads")
     assert fb_item["display_name"] == "Facebook & Threads"
     assert fb_item["active_minutes"] == 10

@@ -18,6 +18,7 @@ from app.clients.elasticsearch import ElasticsearchServiceClient
 from app.clients.opnsense import OPNsenseClient, ServiceHealthStatus
 from app.clients.plex import PlexServiceClient
 from app.config import Settings, apply_runtime_overrides, get_settings
+from app.core.app_registry import list_controllable_apps
 from app.db import get_db_session
 from app.services.audit_and_backup_service import (
     AuditLogListResponse,
@@ -468,6 +469,27 @@ async def post_test_plex_connectivity(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+
+@router.get("/controllable-apps")
+async def get_controllable_apps(
+    _current_user: AuthUserResponse = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """Return metadata for registered controllable applications (`FB-P20-001`)."""
+    return {
+        "apps": [
+            {
+                "app_key": spec.app_key,
+                "display_name": spec.display_name,
+                "show_global_quick_toggle": spec.show_global_quick_toggle,
+                "devices_alias": spec.devices_alias,
+                "domains_alias": spec.domains_alias,
+                "asns_alias": spec.asns_alias,
+                "default_asns": list(spec.default_asns),
+            }
+            for spec in list_controllable_apps()
+        ]
+    }
 
 
 @router.post("/settings/test-all", response_model=AllConnectivityTestResponse)

@@ -68,6 +68,7 @@ const APP_USAGE_CATALOG: ReadonlyArray<{
 }> = [
     { key: 'youtube', displayName: 'YouTube', colorClass: 'text-rose-400' },
     { key: 'plex', displayName: 'Plex', colorClass: 'text-amber-400' },
+    { key: 'roblox', displayName: 'Roblox', colorClass: 'text-sky-400' },
     { key: 'netflix', displayName: 'Netflix', colorClass: 'text-red-400' },
     { key: 'disney_plus', displayName: 'Disney+', colorClass: 'text-cyan-400' },
     { key: 'twitch', displayName: 'Twitch', colorClass: 'text-violet-400' },

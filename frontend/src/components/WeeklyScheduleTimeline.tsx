@@ -117,18 +117,26 @@ export const WeeklyScheduleTimeline: React.FC<WeeklyScheduleTimelineProps> = ({
                 {daySegs.map((seg, idx) => {
                   const leftPct = (seg.startMin / 1440) * 100
                   const widthPct = Math.max(1.5, ((seg.endMin - seg.startMin) / 1440) * 100)
+                  const modeLabel =
+                    seg.rule.block_mode === 'youtube'
+                      ? 'YouTube Only'
+                      : seg.rule.block_mode && seg.rule.block_mode !== 'internet'
+                        ? `${seg.rule.block_mode.charAt(0).toUpperCase()}${seg.rule.block_mode.slice(1)} Only`
+                        : 'Full Internet'
                   const colorClasses = seg.rule.is_snoozed
                     ? 'border-slate-500/70 bg-slate-600/50 text-slate-200'
                     : seg.rule.block_mode === 'youtube'
                       ? 'border-amber-400/70 bg-amber-500/40 text-amber-100 hover:bg-amber-500/55'
-                      : 'border-rose-400/70 bg-rose-500/40 text-rose-100 hover:bg-rose-500/55'
+                      : seg.rule.block_mode && seg.rule.block_mode !== 'internet'
+                        ? 'border-sky-400/70 bg-sky-500/35 text-sky-100 hover:bg-sky-500/50'
+                        : 'border-rose-400/70 bg-rose-500/40 text-rose-100 hover:bg-rose-500/55'
                   return (
                     <button
                       key={`${seg.rule.id}-${seg.day}-${idx}`}
                       type="button"
                       data-testid={`timeline-segment-${seg.rule.id}-${seg.day}`}
                       onClick={() => onSelectSchedule?.(seg.rule)}
-                      title={`${seg.rule.name} (${seg.rule.target_name}) | ${seg.rule.block_mode === 'youtube' ? 'YouTube Only' : 'Full Internet'} | ${seg.rule.start_time} - ${seg.rule.end_time}${seg.rule.is_snoozed ? ' [Snoozed]' : ''}`}
+                      title={`${seg.rule.name} (${seg.rule.target_name}) | ${modeLabel} | ${seg.rule.start_time} - ${seg.rule.end_time}${seg.rule.is_snoozed ? ' [Snoozed]' : ''}`}
                       style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                       className={`absolute top-0.5 bottom-0.5 truncate rounded-xs border px-1 text-[10px] font-semibold transition cursor-pointer ${colorClasses}`}
                     >
