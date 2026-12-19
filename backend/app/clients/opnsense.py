@@ -49,6 +49,7 @@ YOUTUBE_BLOCK_DOMAINS: tuple[str, ...] = (
     "yt3.ggpht.com",
     "yt4.ggpht.com",
     "yt3.googleusercontent.com",
+    "youtube.googleapis.com",
     "youtubei.googleapis.com",
     "youtube-nocookie.com",
     "www.youtube-nocookie.com",
@@ -63,6 +64,7 @@ YOUTUBE_ALLOWED_DOMAIN_SUFFIXES: tuple[str, ...] = (
     "ytimg.com",
     "ggpht.com",
     "youtube-nocookie.com",
+    "youtube.googleapis.com",
     "youtubei.googleapis.com",
     "yt3.googleusercontent.com",
     "wide-youtube.l.google.com",
@@ -86,10 +88,65 @@ def validate_youtube_alias_domain(raw_domain: str) -> str | None:
     return host
 
 
+def is_global_public_ipv4(raw_ip: str) -> str | None:
+    """Return canonical IPv4 string only if it is a globally routable public IP."""
+    try:
+        addr = ipaddress.IPv4Address(str(raw_ip or "").strip())
+    except ValueError:
+        return None
+    if not addr.is_global:
+        return None
+    return str(addr)
+
+
+def plan_youtube_domains_alias_sync(
+    existing_entries: list[str],
+    desired_domains: list[str],
+    *,
+    max_items: int = 1000,
+) -> tuple[list[str], list[str], list[str]]:
+    """Compute `(merged_domains, missing_domains, removed_entries)` for `gateway_youtube_domains`.
+
+    Scrubs non-domain / raw IP / sinkhole (`0.0.0.0`) entries from OPNsense config while keeping
+    all valid YouTube/GoogleVideo hostnames and appending newly observed ones.
+    """
+    valid_existing: list[str] = []
+    valid_existing_set: set[str] = set()
+    removed_entries: list[str] = []
+
+    for raw in existing_entries:
+        validated = validate_youtube_alias_domain(raw)
+        if validated is None:
+            cleaned = str(raw or "").strip()
+            if cleaned:
+                removed_entries.append(cleaned)
+            continue
+        if validated not in valid_existing_set:
+            valid_existing.append(validated)
+            valid_existing_set.add(validated)
+
+    missing_domains: list[str] = []
+    merged_domains = list(valid_existing)
+    merged_set = set(valid_existing_set)
+    cap = max(1, max_items)
+
+    for raw in desired_domains:
+        validated = validate_youtube_alias_domain(raw)
+        if not validated or validated in merged_set:
+            continue
+        if len(merged_domains) >= cap:
+            break
+        merged_domains.append(validated)
+        merged_set.add(validated)
+        missing_domains.append(validated)
+
+    return merged_domains[:cap], missing_domains, removed_entries
+
+
 def normalize_youtube_alias_domains(
     extra_domains: list[str] | tuple[str, ...] | None = None,
     *,
-    max_items: int = 500,
+    max_items: int = 1000,
 ) -> list[str]:
     """Merge default & observed YouTube/GoogleVideo domains and validate hostnames."""
     raw_candidates: list[str] = list(YOUTUBE_BLOCK_DOMAINS)
@@ -536,10 +593,11 @@ class OPNsenseClient:
         resolve_runtime_ips: bool = True,
     ) -> dict[str, Any]:
         """Merge observed `*.googlevideo.com` & YouTube hostnames into `gateway_youtube_domains`."""
-        desired_domains = normalize_youtube_alias_domains(extra_domains)
+        desired_domains = normalize_youtube_alias_domains(extra_domains, max_items=1000)
         added_ips: set[str] = set()
         missing_domains: list[str] = []
-        existing_entries: list[str] = []
+        removed_entries: list[str] = []
+        merged_domains: list[str] = []
 
         async with self._create_http_client() as client:
             uuid_resp = await client.get(
@@ -555,9 +613,12 @@ class OPNsenseClient:
             uuid_val, alias_dict, existing_entries = await self._get_alias_uuid_and_item(
                 client, self._youtube_domains_alias
             )
-            missing_domains = [d for d in desired_domains if d not in existing_entries]
-            if missing_domains:
-                merged_domains = list(dict.fromkeys([*existing_entries, *desired_domains]))
+            merged_domains, missing_domains, removed_entries = (
+                plan_youtube_domains_alias_sync(
+                    existing_entries, desired_domains, max_items=1000
+                )
+            )
+            if missing_domains or removed_entries:
                 upd_resp = await client.post(
                     f"/api/firewall/alias/set_item/{uuid_val}",
                     json=_build_alias_set_item_payload(
@@ -576,40 +637,44 @@ class OPNsenseClient:
                 )
                 self._raise_for_status(reconf_resp, "alias/reconfigure")
 
-                if (
-                    resolve_runtime_ips
-                    and getattr(self._settings, "app_env", "") != "testing"
-                ):
-                    sem = asyncio.Semaphore(25)
+            if (
+                missing_domains
+                and resolve_runtime_ips
+                and getattr(self._settings, "app_env", "") != "testing"
+            ):
+                sem = asyncio.Semaphore(25)
 
-                    async def _resolve_host(hostname: str) -> list[str]:
-                        async with sem:
-                            try:
-                                infos = await asyncio.to_thread(
-                                    socket.getaddrinfo, hostname, 443, socket.AF_INET
-                                )
-                                return [str(info[4][0]) for info in infos if info[4]]
-                            except Exception:
-                                return []
-
-                    resolved_lists = await asyncio.gather(
-                        *[_resolve_host(h) for h in missing_domains]
-                    )
-                    for ip_list in resolved_lists:
-                        for resolved_ip in ip_list:
-                            added_ips.add(resolved_ip)
-                    for resolved_ip in sorted(added_ips):
-                        with suppress(Exception):
-                            await client.post(
-                                f"/api/firewall/alias_util/add/{self._youtube_domains_alias}",
-                                json={"address": resolved_ip},
+                async def _resolve_host(hostname: str) -> list[str]:
+                    async with sem:
+                        try:
+                            infos = await asyncio.to_thread(
+                                socket.getaddrinfo, hostname, 443, socket.AF_INET
                             )
+                            return [str(info[4][0]) for info in infos if info[4]]
+                        except Exception:
+                            return []
+
+                resolved_lists = await asyncio.gather(
+                    *[_resolve_host(h) for h in missing_domains]
+                )
+                for ip_list in resolved_lists:
+                    for raw_ip in ip_list:
+                        public_ip = is_global_public_ipv4(raw_ip)
+                        if public_ip:
+                            added_ips.add(public_ip)
+                for resolved_ip in sorted(added_ips):
+                    with suppress(Exception):
+                        await client.post(
+                            f"/api/firewall/alias_util/add/{self._youtube_domains_alias}",
+                            json={"address": resolved_ip},
+                        )
 
         return {
             "youtube_domains_alias": self._youtube_domains_alias,
             "added_domains": missing_domains,
+            "removed_entries": removed_entries,
             "added_ips": sorted(added_ips),
-            "total_domains": len(existing_entries) + len(missing_domains),
+            "total_domains": len(merged_domains),
         }
 
     async def list_youtube_blocked_ips(self) -> list[str]:

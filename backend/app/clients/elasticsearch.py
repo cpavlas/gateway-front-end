@@ -2376,12 +2376,12 @@ YOUTUBE_DNS_REGISTERED_DOMAINS: tuple[str, ...] = (
 def build_observed_youtube_domains_query(
     *,
     window: str = "30d",
-    size: int = 350,
+    size: int = 1000,
     tz_name: str = "UTC",
 ) -> dict[str, Any]:
     """Build ES query discovering observed `*.googlevideo.com` and YouTube FQDNs."""
     _, es_gte, _ = resolve_time_window(window)
-    safe_size = max(1, min(int(size), 500))
+    safe_size = max(1, min(int(size), 1500))
     return {
         "size": 0,
         "query": {
@@ -2400,6 +2400,7 @@ def build_observed_youtube_domains_query(
                                         )
                                     }
                                 },
+                                {"term": {"dns.question.name": "youtube.googleapis.com"}},
                                 {"wildcard": {"dns.question.name": "*.googlevideo.com"}},
                                 {"wildcard": {"dns.question.name": "*.youtube.com"}},
                                 {"wildcard": {"dns.question.name": "*.ytimg.com"}},
@@ -3191,7 +3192,7 @@ class ElasticsearchServiceClient:
         self,
         *,
         window: str = "30d",
-        size: int = 350,
+        size: int = 1000,
     ) -> list[str]:
         """Query Unbound DNS logs in ES for active YouTube/GoogleVideo CDN hostnames."""
         win_key, _, _ = resolve_time_window(window)
