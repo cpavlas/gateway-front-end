@@ -30,6 +30,7 @@ from app.clients.opnsense import (
     OPNsenseClientError,
     ServiceHealthStatus,
     extract_opnsense_version,
+    is_global_public_ipv4,
     normalize_youtube_alias_domains,
     validate_youtube_alias_domain,
 )
@@ -1153,11 +1154,17 @@ async def test_phase19_2_bug_p19_006_youtube_kill_states_and_googlevideo_harvest
 
     assert "redirector.googlevideo.com" in YOUTUBE_BLOCK_DOMAINS
     assert "wide-youtube.l.google.com" in YOUTUBE_BLOCK_DOMAINS
+    assert "youtube.googleapis.com" in YOUTUBE_BLOCK_DOMAINS
+    assert validate_youtube_alias_domain("youtube.googleapis.com") == "youtube.googleapis.com"
     assert validate_youtube_alias_domain(" RR2---SN-2ONX5C-5P.GoogleVideo.COM. ") == (
         "rr2---sn-2onx5c-5p.googlevideo.com"
     )
     assert validate_youtube_alias_domain("not-youtube.example.com") is None
     assert validate_youtube_alias_domain("bad host name.googlevideo.com") is None
+    assert is_global_public_ipv4("0.0.0.0") is None
+    assert is_global_public_ipv4("127.0.0.1") is None
+    assert is_global_public_ipv4("192.168.1.50") is None
+    assert is_global_public_ipv4("173.194.56.226") == "173.194.56.226"
 
     merged_domains = normalize_youtube_alias_domains(
         [
@@ -1170,6 +1177,8 @@ async def test_phase19_2_bug_p19_006_youtube_kill_states_and_googlevideo_harvest
     assert "evil.example.com" not in merged_domains
 
     # 1. Verify ES observed YouTube/GoogleVideo query + extraction
+    default_obs_query = build_observed_youtube_domains_query(window="30d")
+    assert default_obs_query["aggs"]["observed_domains"]["terms"]["size"] == 1000
     obs_query = build_observed_youtube_domains_query(
         window="30d", size=200, tz_name="America/Los_Angeles"
     )
@@ -1215,7 +1224,12 @@ async def test_phase19_2_bug_p19_006_youtube_kill_states_and_googlevideo_harvest
 
     # 2. Verify OPNsense sync_youtube_domains_alias updates config + resolves runtime IPs
     opn_base = test_settings.opnsense_base_url
-    alias_content_store: list[str] = ["youtube.com", "googlevideo.com"]
+    alias_content_store: list[str] = [
+        "youtube.com",
+        "googlevideo.com",
+        "0.0.0.0",
+        "142.251.144.6",
+    ]
     runtime_domain_ips: list[str] = []
     yt_device_ips: set[str] = set()
     wan_device_ips: set[str] = set()
@@ -1311,7 +1325,8 @@ async def test_phase19_2_bug_p19_006_youtube_kill_states_and_googlevideo_harvest
         socket_mod,
         "getaddrinfo",
         lambda host, port, *_args, **_kwargs: [
-            (socket_mod.AF_INET, socket_mod.SOCK_STREAM, 6, "", ("173.194.56.226", 443))
+            (socket_mod.AF_INET, socket_mod.SOCK_STREAM, 6, "", ("0.0.0.0", 443)),
+            (socket_mod.AF_INET, socket_mod.SOCK_STREAM, 6, "", ("173.194.56.226", 443)),
         ]
         if "googlevideo.com" in str(host)
         else [],
@@ -1320,11 +1335,17 @@ async def test_phase19_2_bug_p19_006_youtube_kill_states_and_googlevideo_harvest
     opn_prod = OPNsenseClient(prod_like_settings)
     sync_res = await opn_prod.sync_youtube_domains_alias(fetched_domains, resolve_runtime_ips=True)
     assert "rr2---sn-2onx5c-5p.googlevideo.com" in sync_res["added_domains"]
+    assert "0.0.0.0" in sync_res["removed_entries"]
+    assert "142.251.144.6" in sync_res["removed_entries"]
+    assert "0.0.0.0" not in alias_content_store
+    assert "142.251.144.6" not in alias_content_store
+    assert "0.0.0.0" not in sync_res["added_ips"]
     assert "173.194.56.226" in sync_res["added_ips"]
     assert "173.194.56.226" in runtime_domain_ips
     # Second sync when nothing new is missing should be a clean no-op
     sync_noop = await opn_prod.sync_youtube_domains_alias(fetched_domains, resolve_runtime_ips=True)
     assert sync_noop["added_domains"] == []
+    assert sync_noop["removed_entries"] == []
 
     # 3. Verify block_device_youtube, block_group_youtube, Bonus Timer start/expiry & kill order
     session_factory = get_session_factory(initialized_db)
